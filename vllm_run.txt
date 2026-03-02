@@ -1,0 +1,192 @@
+================================================================================
+  vLLM Run Commands for Qwen3.5-27B-Q4_K_S.gguf on RTX 3090 (24GB)
+  Target: <20GB VRAM, 14k context, 2-3 concurrent users, max speed
+================================================================================
+
+IMPORTANT NOTES:
+- Qwen3.5-27B uses a HYBRID architecture (Gated DeltaNet linear attention +
+  full attention). This is very new (2026) and vLLM may not fully support it yet.
+  If vLLM fails, consider llama.cpp as a fallback (see bottom of file).
+- GGUF support in vLLM is "highly experimental and under-optimized"
+- The Q4_K_S file should be ~15.8GB when fully downloaded
+- bfloat16 is NOT supported with GGUF - always use --dtype half
+- Always use --tokenizer Qwen/Qwen3.5-27B (GGUF tokenizer conversion is buggy)
+- FP8 KV cache does NOT work on RTX 3090 (needs Hopper/Ada Lovelace)
+
+================================================================================
+  STEP 1: Install vLLM (run this first)
+================================================================================
+
+source .venv/bin/activate
+pip install vllm
+
+================================================================================
+  STEP 2: Try these commands (from most aggressive to most conservative)
+================================================================================
+
+MODEL=/home/zeus/jimmys_projects/vllm/Qwen3.5-27B-Q4_K_S.gguf
+TOKENIZER=Qwen/Qwen3.5-27B
+
+# --------------------------------------------------------------------------
+# CMD 1: Optimistic - 14k context, 3 users, cpu offload to free VRAM for KV cache
+# --------------------------------------------------------------------------
+vllm serve $MODEL \
+  --tokenizer $TOKENIZER \
+  --dtype half \
+  --max-model-len 14336 \
+  --max-num-seqs 4 \
+  --gpu-memory-utilization 0.82 \
+  --cpu-offload-gb 8 \
+  --swap-space 8 \
+  --enforce-eager
+
+# --------------------------------------------------------------------------
+# CMD 2: Same but with higher GPU utilization, less cpu offload
+# --------------------------------------------------------------------------
+vllm serve $MODEL \
+  --tokenizer $TOKENIZER \
+  --dtype half \
+  --max-model-len 14336 \
+  --max-num-seqs 4 \
+  --gpu-memory-utilization 0.80 \
+  --cpu-offload-gb 6 \
+  --swap-space 8 \
+  --enforce-eager
+
+# --------------------------------------------------------------------------
+# CMD 3: 14k context, 2 users, aggressive cpu offload
+# --------------------------------------------------------------------------
+vllm serve $MODEL \
+  --tokenizer $TOKENIZER \
+  --dtype half \
+  --max-model-len 14336 \
+  --max-num-seqs 2 \
+  --gpu-memory-utilization 0.82 \
+  --cpu-offload-gb 10 \
+  --swap-space 16 \
+  --enforce-eager
+
+# --------------------------------------------------------------------------
+# CMD 4: Reduced context (8k) to be more realistic on VRAM, 3 users
+# --------------------------------------------------------------------------
+vllm serve $MODEL \
+  --tokenizer $TOKENIZER \
+  --dtype half \
+  --max-model-len 8192 \
+  --max-num-seqs 4 \
+  --gpu-memory-utilization 0.82 \
+  --cpu-offload-gb 6 \
+  --swap-space 8 \
+  --enforce-eager
+
+# --------------------------------------------------------------------------
+# CMD 5: 8k context, no cpu offload, see if it fits natively under 20GB
+# --------------------------------------------------------------------------
+vllm serve $MODEL \
+  --tokenizer $TOKENIZER \
+  --dtype half \
+  --max-model-len 8192 \
+  --max-num-seqs 3 \
+  --gpu-memory-utilization 0.82 \
+  --enforce-eager
+
+# --------------------------------------------------------------------------
+# CMD 6: Conservative - 4k context, multiple users, no offload
+# --------------------------------------------------------------------------
+vllm serve $MODEL \
+  --tokenizer $TOKENIZER \
+  --dtype half \
+  --max-model-len 4096 \
+  --max-num-seqs 4 \
+  --gpu-memory-utilization 0.82 \
+  --enforce-eager
+
+# --------------------------------------------------------------------------
+# CMD 7: Speed-focused - drop enforce-eager for CUDA graphs (uses more VRAM)
+# --------------------------------------------------------------------------
+vllm serve $MODEL \
+  --tokenizer $TOKENIZER \
+  --dtype half \
+  --max-model-len 8192 \
+  --max-num-seqs 3 \
+  --gpu-memory-utilization 0.82 \
+  --cpu-offload-gb 6 \
+  --swap-space 8
+
+# --------------------------------------------------------------------------
+# CMD 8: Single user, full 14k context, minimal memory overhead
+# --------------------------------------------------------------------------
+vllm serve $MODEL \
+  --tokenizer $TOKENIZER \
+  --dtype half \
+  --max-model-len 14336 \
+  --max-num-seqs 1 \
+  --gpu-memory-utilization 0.82 \
+  --cpu-offload-gb 8 \
+  --enforce-eager
+
+# --------------------------------------------------------------------------
+# CMD 9: Kitchen sink - every memory saving flag, 14k, 3 users
+# --------------------------------------------------------------------------
+vllm serve $MODEL \
+  --tokenizer $TOKENIZER \
+  --dtype half \
+  --max-model-len 14336 \
+  --max-num-seqs 4 \
+  --gpu-memory-utilization 0.82 \
+  --cpu-offload-gb 10 \
+  --swap-space 16 \
+  --enforce-eager \
+  --enable-prefix-caching \
+  --max-num-batched-tokens 4096
+
+# --------------------------------------------------------------------------
+# CMD 10: Bare minimum - just try to load and serve, let vLLM figure it out
+# --------------------------------------------------------------------------
+vllm serve $MODEL \
+  --tokenizer $TOKENIZER \
+  --dtype half \
+  --max-model-len 4096 \
+  --gpu-memory-utilization 0.82 \
+  --enforce-eager
+
+================================================================================
+  FALLBACK: If vLLM doesn't support Qwen3.5's hybrid architecture, use llama.cpp
+================================================================================
+
+# Install llama.cpp server (if needed):
+#   pip install llama-cpp-python[server]
+#   OR build from source: https://github.com/ggml-org/llama.cpp
+
+# llama.cpp is much more mature for GGUF and likely supports Qwen3.5 already.
+# It also uses significantly less memory than vLLM for GGUF models.
+
+# llama-server \
+#   -m /home/zeus/jimmys_projects/vllm/Qwen3.5-27B-Q4_K_S.gguf \
+#   -c 14336 \
+#   -ngl 99 \
+#   --parallel 3 \
+#   --host 0.0.0.0 \
+#   --port 8080
+
+================================================================================
+  NOTES ON SETTINGS
+================================================================================
+
+--gpu-memory-utilization 0.82  = 82% of 24GB = ~19.7GB (under your 20GB cap)
+--max-num-seqs N               = max concurrent sequences (set to user count + 1)
+--cpu-offload-gb N             = offload N GB of model weights to CPU RAM
+--enforce-eager                = saves ~500MB VRAM but slower (no CUDA graphs)
+--swap-space N                 = GiB of CPU swap for KV cache overflow
+--enable-prefix-caching        = reuses KV cache for shared system prompts
+--max-num-batched-tokens N     = limits tokens per batch iteration
+
+REALITY CHECK:
+- Model weights: ~15-16 GB in VRAM (without cpu offload)
+- 14k ctx x 3 users KV cache: ~20 GB (for standard 27B arch)
+- Your GPU total: 24 GB, target: 20 GB
+- Without cpu-offload-gb, 14k + multi-user is NOT feasible
+- With cpu-offload-gb, latency will increase but it may fit
+- Qwen3.5 uses hybrid attention so KV cache may be smaller than
+  standard transformers (linear attention layers don't need full KV cache)
+  -- this could work in your favor if vLLM handles it correctly
