@@ -1,0 +1,18 @@
+# Engine selection (if not default)
+VLLM_USE_V1=1
+
+# GPU targeting
+CUDA_VISIBLE_DEVICES=0
+TORCH_CUDA_ARCH_LIST="8.6"
+CUDA_MODULE_LOADING=LAZY
+
+# Memory management
+PYTORCH_CUDA_ALLOC_CONF="expandable_segments:True,garbage_collection_threshold:0.8"
+
+# Performance
+CUDA_LAUNCH_BLOCKING=0
+TOKENIZERS_PARALLELISM=false
+OMP_NUM_THREADS=4
+
+# Telemetry (minor)
+VLLM_NO_USAGE_STATS=1

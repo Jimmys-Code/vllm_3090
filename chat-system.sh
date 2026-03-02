@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 SYSTEM_PROMPT=$(cat "$(dirname "$0")/system_prompt.txt")
-USER_MSG="${1:-Hello}"
+USER_MSG="${1:-Hello} Write a short story and explain everything that you know."
 
 PAYLOAD=$(python3 -c "
 import json, sys

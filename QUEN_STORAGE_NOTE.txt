@@ -1,0 +1,6 @@
+Qwen model storage moved to /mnt/bigdrive.
+This path is kept working via symlink:
+  ~/jimmys_projects/vllm/Qwen3.5-27B-AWQ-4bit
+
+Hugging Face cache defaults are set in ~/.zshrc to /mnt/bigdrive/ai-data/hf-cache.
+Run: source ~/.zshrc
