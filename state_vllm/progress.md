@@ -1,43 +1,41 @@
-# CURRENT STATE
+# CURRENT STATE — vLLM
 
-## Status: RUNNING — Attempt 7 starting (mamba-ssm-cache-dtype float16)
-## Attempt: 7
-## Phase: 2 (START SERVER — waiting for startup)
+## Status: PAUSED — Switching to SGLang (alternating strategy)
+## Attempt: 15 (next)
 ## Successes found: 0
-## Target: 3 successes minimum
 
-## Key constraints discovered:
-1. Model weights = 17.65 GiB (FIXED, can't change)
-2. cpu-offload-gb CRASHES on this vLLM version for Qwen3.5
-3. gpu-mem < 0.90 starves KV cache (only 4 blocks at 0.89, 1 block at 0.87)
-4. enforce-eager halves TPS (40→16.8) — CUDA graphs essential
-5. Prefix caching saves ~5300ms TTFT on attention layers but Mamba recomputation ~1300ms remains
-6. TTFT ~1300ms is caused by Mamba recomputation, NOT chunked prefill
-7. Mamba alignment forces block_size=1568, can't reduce it
-8. max-num-batched-tokens=8192 vs 1568 makes NO difference to TTFT
-9. VRAM at gpu-mem=0.91: ~21.3-22.2 GB (target is 20.5 GB)
-10. Disabling prefix caching makes TTFT 5x worse (6600ms vs 1300ms)
-11. CRITICAL: Only 6 KV blocks at 0.91. System prompt needs 5. No room for prefix cache retention.
+## Best results so far:
+- Attempt 14 (fp8, 0.88): VRAM 20.46 ✅, TTFT 545ms ❌, TPS 41.2 ✅, conc TPS 28.1 ❌
+- Attempt 12 (auto, 0.90): VRAM 20.62, TTFT 195ms ✅, TPS 40.4 ✅, conc TPS 24.8 ❌
+- Attempt 11 (fp8, 0.90): VRAM 20.95, TTFT 582ms, TPS 37.3, conc TPS 37.2 ✅
 
-## BREAKTHROUGH RESEARCH FINDINGS:
-- `--mamba-ssm-cache-dtype float16` could cut temporal state from float32 (3,072 KB) to float16 (1,536 KB)
-- Would reduce block_size from 1568 to ~784, doubling blocks from 6 to ~12
-- With 12 blocks: 5 prefix + 5 cached + 2 generation = feasible!
-- `--mamba-cache-mode align` could actually cache Mamba states for prefix reuse
-- `--kv-offloading-size N` could extend KV cache to CPU RAM
+## Key insight: IMPOSSIBLE TRADEOFF
+- bf16 KV: TTFT 195ms (PASS) but not enough KV tokens for 2 users
+- fp8 KV: enough KV tokens but TTFT 545ms (FAIL, fp8 dequant overhead)
+- VRAM: 20.46 at fp8/0.88 or 20.62 at auto/0.90 (both CLOSE/PASS)
+
+## Key constraints:
+1. Model weights = 17.65 GiB (FIXED)
+2. cpu-offload-gb CRASHES
+3. enforce-eager halves TPS — CUDA graphs essential
+4. Prefix caching essential (saves 5300ms TTFT)
+5. mamba-ssm-cache-dtype float16 halves block size (1568→800), doubles blocks
+6. mamba-cache-mode align slightly helps TPS
+7. Nightly image has MUCH better concurrent TPS than working
+8. bf16 KV cache gives 195ms TTFT (prefix cache efficient)
+9. fp8 KV cache adds ~350ms TTFT overhead (dequant during prefix replay)
 
 ## Dead ends (DO NOT RETRY):
-- gpu-memory-utilization=0.87 (1 block), 0.89 (4 blocks) — starves KV cache
+- gpu-mem=0.87 with working image (starves KV cache)
 - cpu-offload-gb (crashes)
 - enforce-eager (halves TPS)
-- max-num-batched-tokens=8192 (no TTFT improvement)
+- max-num-batched-tokens=8192 (no improvement)
 - Disabling prefix caching (5x worse TTFT)
+- kv-cache-dtype auto + gpu-mem 0.92 (more VRAM, no help)
 
-## Current attempt:
-- Attempt 7: --mamba-ssm-cache-dtype float16 (could double KV blocks!)
-
-## Queue:
-- Attempt 8: --mamba-ssm-cache-dtype float16 + --mamba-cache-mode align (cache Mamba state)
-- Attempt 9: gpu-mem=0.93 (more KV blocks, but higher VRAM)
-- Attempt 10: --kv-offloading-size with CPU KV cache
-- Attempt 11: Combinations of above
+## Queue (next vLLM attempts):
+- Attempt 15: fp8_e5m2 KV cache (lighter fp8 variant, might reduce dequant overhead)
+- Attempt 16: auto KV + gpu-mem=0.95 (max KV tokens with bf16)
+- Attempt 17: fp8 KV + gpu-mem=0.89 (between 0.88 and 0.90)
+- Attempt 18: num-gpu-blocks-override to manually control KV allocation
+- Attempt 19: kv-offloading-size for CPU KV cache spillover

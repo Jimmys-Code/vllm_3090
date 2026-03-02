@@ -1,4 +1,5 @@
 # Virtual environment
+models/
 .venv/
 
 # Model files

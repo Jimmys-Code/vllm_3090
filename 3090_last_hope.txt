@@ -1,0 +1,12 @@
+docker run --gpus all \
+    -p 8000:8000 \
+    --ipc=host \
+    -v ~/.cache/huggingface:/root/.cache/huggingface \
+    vllm/vllm-openai:nightly \
+    cyankiwi/Qwen3.5-27B-AWQ-4bit \
+    --max-model-len 16144 \
+    --reasoning-parser qwen3 \
+    --enable-auto-tool-choice \
+    --tool-call-parser qwen3_coder \
+    --gpu-memory-utilization 0.9 \
+    --enable-prefix-caching
