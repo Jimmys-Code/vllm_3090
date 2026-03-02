@@ -14,6 +14,7 @@ docker run --gpus all \
     --kv-cache-dtype fp8 \
     --max-num-seqs 1 \
     --language-model-only \
+    --enable-prefix-caching  \
     -cc '{"inductor_compile_config": {"benchmark_combo_kernel": false, "combo_kernels": false}}'
 
 
@@ -34,5 +35,6 @@ docker run --gpus all \
     --gpu-memory-utilization 0.9 \
     --kv-cache-dtype fp8 \
     --max-num-seqs 2 \
+    --enable-prefix-caching \
     --language-model-only \
     -cc '{"inductor_compile_config": {"benchmark_combo_kernel": false, "combo_kernels": false}}'
