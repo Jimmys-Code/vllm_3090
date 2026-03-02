@@ -1,0 +1,37 @@
+# =============================================================================
+# Qwen3.5-27B-AWQ-4bit — BEST CONFIG for RTX 3090
+# =============================================================================
+#
+# RESULTS (post-warmup, thinking disabled):
+#   Single:       TTFT=81ms   TPS=40.9
+#   2 Concurrent: TTFT~170ms  TPS=~36  (shared system prompt via prefix caching)
+#
+# Context: 12k tokens per user | Concurrency: 2 users | VRAM: ~22 GiB
+# KV cache: 1.55 GiB / 12,544 tokens (fp8)
+# Prefix caching: ON — 7.5k system prompt stored once, shared across users
+#
+# First request after startup has ~44s TTFT (torch.compile warmup).
+# Run ./warmup.sh after startup to pre-warm prefix cache + compile.
+#
+# To disable thinking per-request, add to API call:
+#   "chat_template_kwargs": {"enable_thinking": false}
+#
+# =============================================================================
+
+docker run --gpus all \
+    -p 8000:8000 \
+    --ipc=host \
+    -e PYTORCH_CUDA_ALLOC_CONF=expandable_segments:True \
+    -v ~/.cache/huggingface:/root/.cache/huggingface \
+    vllm/vllm-openai:working \
+    cyankiwi/Qwen3.5-27B-AWQ-4bit \
+    --max-model-len 12288 \
+    --reasoning-parser qwen3 \
+    --enable-auto-tool-choice \
+    --tool-call-parser qwen3_coder \
+    --gpu-memory-utilization 0.92 \
+    --kv-cache-dtype fp8 \
+    --max-num-seqs 2 \
+    --language-model-only \
+    --enable-prefix-caching \
+    -cc '{"inductor_compile_config": {"benchmark_combo_kernel": false, "combo_kernels": false}}'
