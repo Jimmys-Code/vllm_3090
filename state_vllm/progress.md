@@ -1,41 +1,34 @@
 # CURRENT STATE — vLLM
 
-## Status: PAUSED — Switching to SGLang (alternating strategy)
-## Attempt: 15 (next)
-## Successes found: 0
+## Status: BEST CONFIG FOUND — Attempt 18
+## Attempt: 24 (next)
+## Successes found: 0 (1 CLOSE saved)
 
-## Best results so far:
-- Attempt 14 (fp8, 0.88): VRAM 20.46 ✅, TTFT 545ms ❌, TPS 41.2 ✅, conc TPS 28.1 ❌
-- Attempt 12 (auto, 0.90): VRAM 20.62, TTFT 195ms ✅, TPS 40.4 ✅, conc TPS 24.8 ❌
-- Attempt 11 (fp8, 0.90): VRAM 20.95, TTFT 582ms, TPS 37.3, conc TPS 37.2 ✅
+## Best result: Attempt 18 (auto KV, batch=400, gpu-mem=0.90)
 
-## Key insight: IMPOSSIBLE TRADEOFF
-- bf16 KV: TTFT 195ms (PASS) but not enough KV tokens for 2 users
-- fp8 KV: enough KV tokens but TTFT 545ms (FAIL, fp8 dequant overhead)
-- VRAM: 20.46 at fp8/0.88 or 20.62 at auto/0.90 (both CLOSE/PASS)
+| Metric | Single | Concurrent | Target | Status |
+|--------|--------|-----------|--------|--------|
+| VRAM | 20.46 GB | 20.46 GB | <20.5 GB | **PASS** |
+| TTFT | 190-203ms | 203-391ms | <300ms | PASS single / CLOSE conc |
+| TPS | 40.2-40.7 | 30.7-34.2 | >30 | **PASS** |
 
-## Key constraints:
-1. Model weights = 17.65 GiB (FIXED)
-2. cpu-offload-gb CRASHES
-3. enforce-eager halves TPS — CUDA graphs essential
-4. Prefix caching essential (saves 5300ms TTFT)
-5. mamba-ssm-cache-dtype float16 halves block size (1568→800), doubles blocks
-6. mamba-cache-mode align slightly helps TPS
-7. Nightly image has MUCH better concurrent TPS than working
-8. bf16 KV cache gives 195ms TTFT (prefix cache efficient)
-9. fp8 KV cache adds ~350ms TTFT overhead (dequant during prefix replay)
+### Concurrent TTFT Breakdown:
+- UserA_msg1: 306-309ms (6-9ms over target)
+- UserB_msg1: 386-391ms (waiting for UserA prefill)
+- All subsequent messages: 201-242ms ✅
 
-## Dead ends (DO NOT RETRY):
-- gpu-mem=0.87 with working image (starves KV cache)
-- cpu-offload-gb (crashes)
-- enforce-eager (halves TPS)
-- max-num-batched-tokens=8192 (no improvement)
-- Disabling prefix caching (5x worse TTFT)
-- kv-cache-dtype auto + gpu-mem 0.92 (more VRAM, no help)
+## KEY FINDINGS (do NOT retry):
+1. fp8 KV cache disables prefix caching → 582ms TTFT (dead end)
+2. auto/bf16 KV + prefix caching → 195ms TTFT ✅
+3. max-num-batched-tokens=400: CRITICAL — fixes concurrent TPS from 24.4 to 32.8+
+4. float32 mamba cache: 2x worse TTFT and VRAM (dead end)
+5. SGLang: 1.5s TTFT, 5 TPS concurrent (fundamentally unsuitable)
+6. compilation level 0/1: crashes or 30% TPS drop (need full compilation)
+7. gpu-mem 0.89: too little KV cache (dead end)
+8. Concurrent warmup: wastes KV, hurts benchmark
 
-## Queue (next vLLM attempts):
-- Attempt 15: fp8_e5m2 KV cache (lighter fp8 variant, might reduce dequant overhead)
-- Attempt 16: auto KV + gpu-mem=0.95 (max KV tokens with bf16)
-- Attempt 17: fp8 KV + gpu-mem=0.89 (between 0.88 and 0.90)
-- Attempt 18: num-gpu-blocks-override to manually control KV allocation
-- Attempt 19: kv-offloading-size for CPU KV cache spillover
+## Remaining ideas to try:
+- Attempt 24: Try with a shorter system prompt (~4k tokens instead of 7k)
+- Attempt 25: Try different mamba_full_memory_ratio values
+- Attempt 26: Try different page_size values
+- Attempt 27: Try speculative decoding for TPS boost (may help concurrent)

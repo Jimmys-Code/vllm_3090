@@ -101,3 +101,49 @@ KV: 14,662 max tokens. 3 max running requests.
 - No prefix caching for Mamba state → TTFT 1.5s per request
 - VRAM too high (23.2 GB) — need to reduce mem-fraction
 - Concurrent TPS drops to 27.7
+
+## Attempt 5 — FAIL — 2026-03-03
+
+**Config changes:** mem-fraction-static=0.85
+
+**Notes:** CUDA graph capture failed: `capture_bs=[0]`. Not enough memory for any batch size after KV allocation.
+
+---
+
+## Attempt 6 — FAIL — 2026-03-03
+
+**Config changes:** mem-fraction-static=0.88, --disable-cuda-graph
+
+**Results:**
+| Metric | Single | Conc=2 | Target | Status |
+|--------|--------|--------|--------|--------|
+| VRAM | 21.83 GB | 21.83 GB | <20.5 GB | FAIL |
+| TTFT | 97-99ms | 98-172ms | <300ms | PASS |
+| TPS | N/A (1 tok) | N/A (1 tok) | >30 | FAIL |
+
+max_total_num_tokens=7176, max_running_requests=1. System prompt (~7k tokens) consumes nearly all KV cache, leaving ~176 tokens for generation → only 1 token output. USELESS config.
+
+**Notes:** disable-cuda-graph didn't save meaningful VRAM (21.83 vs ~22.7 at 0.92). Model only generates 1 token per response due to KV exhaustion.
+
+---
+
+## Attempt 7 — FAIL — 2026-03-03
+
+**Config changes:** kv-cache-dtype fp8_e5m2 (instead of bf16), mem-fraction-static=0.90
+
+**Results:**
+| Metric | Single | Conc=2 | Target | Status |
+|--------|--------|--------|--------|--------|
+| VRAM | 22.72 GB | 22.72 GB | <20.5 GB | FAIL |
+| TTFT | 1559-1564ms | 1493-2966ms | <300ms | FAIL |
+| TPS | 40.1-40.3 | 5.1-36.0 | >30 | FAIL conc |
+
+max_total_num_tokens=21843, max_running_requests=2. fp8 KV gives plenty of tokens but doesn't help TTFT (still 1.5s Mamba recomputation). Concurrent TPS drops to 5.1 — terrible.
+
+**CONCLUSION: SGLang fundamentally unsuitable for this model.**
+- No prefix caching for Mamba states → TTFT stuck at 1.5s
+- Concurrent performance terrible (5.1 TPS)
+- Higher VRAM than vLLM (22.72 vs 20.5-21)
+- vLLM is clearly the better engine for Qwen3.5 hybrid Mamba/Transformer
+
+---
