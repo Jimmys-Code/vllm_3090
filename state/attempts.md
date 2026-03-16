@@ -147,3 +147,43 @@ max_total_num_tokens=21843, max_running_requests=2. fp8 KV gives plenty of token
 - vLLM is clearly the better engine for Qwen3.5 hybrid Mamba/Transformer
 
 ---
+
+## Attempt 8 — FAIL — 2026-03-03
+
+**Config changes:** Fresh SGLang dev image (pulled 2026-03-03), mem-fraction-static=0.90, with Marlin patch + SGLANG_MAMBA_CONV_DTYPE=float16
+
+**Docker command:**
+```bash
+docker run -d --name vllm-bench --gpus all \
+    -p 8000:8000 --shm-size 32g --ipc=host \
+    -e SGLANG_MAMBA_CONV_DTYPE=float16 \
+    -v ~/.cache/huggingface:/root/.cache/huggingface \
+    -v sglang_patches/compressed_tensors_wNa16.py:/sgl-workspace/sglang/python/sglang/srt/layers/quantization/compressed_tensors/schemes/compressed_tensors_wNa16.py \
+    lmsysorg/sglang:dev \
+    python3 -m sglang.launch_server \
+    --model-path cyankiwi/Qwen3.5-27B-AWQ-4bit \
+    --host 0.0.0.0 --port 8000 \
+    --context-length 12000 --mem-fraction-static 0.90 \
+    --dtype float16 --mamba-ssm-dtype float16 --kv-cache-dtype bf16 \
+    --reasoning-parser qwen3 --tool-call-parser qwen3_coder \
+    --quantization compressed-tensors
+```
+
+**Results:**
+| Metric | Single | 2-Phone | Mixed-Phone | Mixed-Helper | Target |
+|--------|--------|---------|-------------|-------------|--------|
+| VRAM | 22.75 GB | 22.75 GB | 22.75 GB | — | <20.5 |
+| TTFT | 1489ms | 4260ms | 13960ms | 13398ms | <300/<400 |
+| TPS | 40.7 | 40.6 | 40.6 | 41.1 | >30/>20 |
+
+**Notes:**
+- NEW: SGLang now has GDN kernel support (linear_attn_backend=triton) and hybrid linear attention
+- NEW: CUDA graph capture works (bs=[1])
+- max_running_requests=1, KV cache 7824 tokens, max_mamba_cache_size=4
+- TTFT still 1.5s single (no Mamba prefix caching)
+- Concurrent: requests serialize, TTFT explodes to 4s+ (2-phone) and 13-14s (mixed 2+2)
+- TPS is EXCELLENT (40.7 consistently) — better than vLLM concurrent
+- Output quality questionable: repetitive loops in creative writing prompt
+- STILL fundamentally blocked by no Mamba prefix caching → 1.5s minimum TTFT per request
+
+---

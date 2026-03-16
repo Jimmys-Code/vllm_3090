@@ -1,7 +1,8 @@
 #!/usr/bin/env python3
 """
 vLLM Concurrency Benchmark
-Tests: warmup → single user (3 msgs) → two users simultaneous (3 msgs each)
+Tests: warmup → single user (3 msgs) → two phone agents simultaneous (3 msgs each)
+     → mixed workload (2 phone agents + 2 helper agents simultaneous)
 Targets: <20.5GB VRAM | <300ms TTFT | >30 TPS | 12k ctx | ~7-8k sys prompt
 """
 
@@ -24,6 +25,24 @@ SYSTEM_PROMPT = (SCRIPT_DIR / "system_prompt.txt").read_text()
 RESULTS_DIR = SCRIPT_DIR / "benchmark_results"
 RESULTS_DIR.mkdir(exist_ok=True)
 
+# Small system prompt for helper/background agents (~1k tokens)
+HELPER_SYSTEM_PROMPT = """You are a concise classification assistant for a solar energy company's phone system. Your job is to analyze short text snippets and respond with structured JSON answers. Keep responses minimal and precise.
+
+Rules:
+- Always respond in valid JSON format
+- Be deterministic — same input should give same output
+- Do not explain your reasoning unless asked
+- Process requests as fast as possible
+
+You handle these classification tasks:
+1. Filler word detection: Given a transcript snippet, identify if it contains only filler words (um, uh, like, you know, so, well, I mean, basically, actually, right, okay, hmm, ah, er)
+2. Intent classification: Given a customer message, classify intent as one of: greeting, question, complaint, scheduling, pricing, technical_support, farewell, other
+3. Sentiment analysis: Given text, classify as: positive, negative, neutral
+4. Yes/No extraction: Given a customer response, determine if they said yes or no
+5. Language detection: Given text, identify the language
+6. Urgency scoring: Given a message, rate urgency 1-5 (1=not urgent, 5=emergency)
+7. Topic tagging: Given text, return relevant tags from: solar, battery, inverter, hot_water, installation, maintenance, billing, warranty, general"""
+
 # Colors
 RED = "\033[0;31m"
 GREEN = "\033[0;32m"
@@ -45,6 +64,16 @@ PROMPTS = [
     "Do you ship to Papua New Guinea?",
 ]
 
+# Short prompts for helper/background agents
+HELPER_PROMPTS = [
+    'Is this a filler word? "um yeah so like basically". Respond JSON: {"filler_only": true/false}',
+    'Classify intent: "How much would a 10kW system cost me?". Respond JSON: {"intent": "..."}',
+    'Sentiment: "I\'ve been waiting three weeks and nobody called back". Respond JSON: {"sentiment": "..."}',
+    'Did the customer say yes or no? "Yeah that sounds good to me". Respond JSON: {"answer": "..."}',
+    'Urgency 1-5: "My inverter is making a burning smell". Respond JSON: {"urgency": N}',
+    'Tags: "My battery isn\'t charging overnight". Respond JSON: {"tags": [...]}',
+]
+
 
 def get_vram_mb():
     try:
@@ -61,15 +90,38 @@ def get_vram_gb():
     return get_vram_mb() / 1024
 
 
-def send_request(prompt: str, label: str) -> dict:
+def get_vllm_vram_mb():
+    """Get VRAM used by vLLM process only (excludes desktop/other processes)."""
+    try:
+        out = subprocess.check_output(
+            ["nvidia-smi", "--query-compute-apps=pid,used_gpu_memory",
+             "--format=csv,noheader,nounits"],
+            text=True,
+        ).strip()
+        total = 0
+        for line in out.split("\n"):
+            if line.strip():
+                parts = line.split(",")
+                if len(parts) >= 2:
+                    total += int(parts[1].strip())
+        return total
+    except Exception:
+        return 0
+
+
+def send_request(prompt: str, label: str, system_prompt: str = None, max_tokens: int = None) -> dict:
     """Send a streaming request and measure TTFT, TPS, etc."""
+    if system_prompt is None:
+        system_prompt = SYSTEM_PROMPT
+    if max_tokens is None:
+        max_tokens = MAX_TOKENS
     payload = json.dumps({
         "model": MODEL,
         "messages": [
-            {"role": "system", "content": SYSTEM_PROMPT},
+            {"role": "system", "content": system_prompt},
             {"role": "user", "content": prompt},
         ],
-        "max_tokens": MAX_TOKENS,
+        "max_tokens": max_tokens,
         "temperature": TEMPERATURE,
         "stream": True,
         "chat_template_kwargs": {"enable_thinking": False},
@@ -147,11 +199,22 @@ def send_request(prompt: str, label: str) -> dict:
 
 
 def send_3_sequential(prefix: str, offset: int = 0) -> list:
-    """Send 3 messages back-to-back, return list of results."""
+    """Send 3 messages back-to-back (phone agent, full system prompt)."""
     results = []
     for i in range(3):
         idx = (offset + i) % len(PROMPTS)
         r = send_request(PROMPTS[idx], f"{prefix}_msg{i+1}")
+        results.append(r)
+    return results
+
+
+def send_3_helper(prefix: str, offset: int = 0) -> list:
+    """Send 3 messages back-to-back (helper agent, small system prompt, short responses)."""
+    results = []
+    for i in range(3):
+        idx = (offset + i) % len(HELPER_PROMPTS)
+        r = send_request(HELPER_PROMPTS[idx], f"{prefix}_msg{i+1}",
+                         system_prompt=HELPER_SYSTEM_PROMPT, max_tokens=80)
         results.append(r)
     return results
 
@@ -266,6 +329,59 @@ def main():
     print(f"\n  VRAM: {BOLD}{get_vram_gb():.2f} GB{NC}")
 
     # ══════════════════════════════════════════════════════════════
+    # PHASE 4: MIXED — 2 phone agents + 2 helper agents simultaneous
+    # ══════════════════════════════════════════════════════════════
+    print(f"\n{BOLD}── Phase 4: Mixed Workload (2 Phone + 2 Helper agents) ──{NC}")
+    print(f"  {YELLOW}Phone agents: 7k system prompt, full responses{NC}")
+    print(f"  {YELLOW}Helper agents: ~1k system prompt, short JSON responses{NC}")
+
+    mixed_phone_a = []
+    mixed_phone_b = []
+    mixed_helper_a = []
+    mixed_helper_b = []
+
+    def mixed_pa():
+        mixed_phone_a.extend(send_3_sequential("PhoneA", 0))
+    def mixed_pb():
+        mixed_phone_b.extend(send_3_sequential("PhoneB", 5))
+    def mixed_ha():
+        mixed_helper_a.extend(send_3_helper("HelperA", 0))
+    def mixed_hb():
+        mixed_helper_b.extend(send_3_helper("HelperB", 3))
+
+    threads = [
+        threading.Thread(target=mixed_pa),
+        threading.Thread(target=mixed_pb),
+        threading.Thread(target=mixed_ha),
+        threading.Thread(target=mixed_hb),
+    ]
+    for t in threads:
+        t.start()
+    for t in threads:
+        t.join()
+
+    mixed_results = sorted(
+        mixed_phone_a + mixed_phone_b + mixed_helper_a + mixed_helper_b,
+        key=lambda r: r["label"],
+    )
+    print_results(mixed_results)
+    save_results(mixed_results, "mixed_workload.txt")
+
+    mixed_phone = [r for r in mixed_phone_a + mixed_phone_b if r["status"] == "OK"]
+    mixed_helper = [r for r in mixed_helper_a + mixed_helper_b if r["status"] == "OK"]
+
+    if mixed_phone:
+        mp_ttft = max(r["ttft_ms"] for r in mixed_phone)
+        mp_tps = min(r["tps"] for r in mixed_phone)
+        print(f"\n  Phone agents worst:  TTFT={mp_ttft}ms  TPS={mp_tps}")
+    if mixed_helper:
+        mh_ttft = max(r["ttft_ms"] for r in mixed_helper)
+        mh_tps = min(r["tps"] for r in mixed_helper)
+        print(f"  Helper agents worst: TTFT={mh_ttft}ms  TPS={mh_tps}")
+
+    print(f"\n  VRAM: {BOLD}{get_vram_gb():.2f} GB{NC}")
+
+    # ══════════════════════════════════════════════════════════════
     # SUMMARY
     # ══════════════════════════════════════════════════════════════
     print(f"\n{BOLD}═══════════════════════════════════════════════════════{NC}")
@@ -274,6 +390,14 @@ def main():
 
     vram_mb = get_vram_mb()
     vram_gb = get_vram_gb()
+    vllm_vram_mb = get_vllm_vram_mb()
+    vllm_vram_gb = vllm_vram_mb / 1024
+    desktop_mb = vram_mb - vllm_vram_mb
+
+    print(f"\n  {BOLD}VRAM Breakdown:{NC}")
+    print(f"    vLLM process:    {vllm_vram_gb:.2f} GB ({vllm_vram_mb} MiB)")
+    print(f"    Desktop/other:   {desktop_mb/1024:.2f} GB ({desktop_mb} MiB)")
+    print(f"    Total GPU:       {vram_gb:.2f} GB ({vram_mb} MiB)")
 
     # Analyze
     s_ok = [r for r in single_results if r["status"] == "OK"]
@@ -284,30 +408,50 @@ def main():
     d_ttft_max = max((r["ttft_ms"] for r in d_ok), default=0)
     d_tps_min = min((r["tps"] for r in d_ok), default=0)
 
+    # Mixed workload stats
+    m_phone_ok = [r for r in (mixed_phone_a + mixed_phone_b) if r["status"] == "OK"]
+    m_helper_ok = [r for r in (mixed_helper_a + mixed_helper_b) if r["status"] == "OK"]
+    m_all_ok = m_phone_ok + m_helper_ok
+
+    m_phone_ttft = max((r["ttft_ms"] for r in m_phone_ok), default=0)
+    m_phone_tps = min((r["tps"] for r in m_phone_ok), default=0)
+    m_helper_ttft = max((r["ttft_ms"] for r in m_helper_ok), default=0)
+    m_helper_tps = min((r["tps"] for r in m_helper_ok), default=0)
+
     print()
     print(
-        f"  {BOLD}{'':20}  {'Single User':14}  {'Two Users':14}  {'Target':10}{NC}"
+        f"  {BOLD}{'':20}  {'Single':10}  {'2-Phone':10}  {'Mixed-Phone':12}  {'Mixed-Helper':12}  {'Target':10}{NC}"
     )
-    print("  " + "─" * 62)
+    print("  " + "─" * 82)
 
     s_ttft_c = GREEN if s_ttft_max <= 300 else RED
     d_ttft_c = GREEN if d_ttft_max <= 300 else RED
+    mp_ttft_c = GREEN if m_phone_ttft <= 300 else RED
+    mh_ttft_c = GREEN if m_helper_ttft <= 300 else RED
     print(
-        f"  {'TTFT (worst)':20}  {s_ttft_c}{s_ttft_max}ms{'':<10}{NC}  "
-        f"{d_ttft_c}{d_ttft_max}ms{'':<10}{NC}  <300ms"
+        f"  {'TTFT (worst)':20}  {s_ttft_c}{s_ttft_max}ms{'':<6}{NC}  "
+        f"{d_ttft_c}{d_ttft_max}ms{'':<6}{NC}  "
+        f"{mp_ttft_c}{m_phone_ttft}ms{'':<8}{NC}  "
+        f"{mh_ttft_c}{m_helper_ttft}ms{'':<8}{NC}  <300ms"
     )
 
     s_tps_c = GREEN if s_tps_min >= 30 else RED
     d_tps_c = GREEN if d_tps_min >= 30 else RED
+    mp_tps_c = GREEN if m_phone_tps >= 20 else RED
+    mh_tps_c = GREEN if m_helper_tps >= 20 else RED
     print(
-        f"  {'TPS (worst)':20}  {s_tps_c}{s_tps_min} tok/s{'':<6}{NC}  "
-        f"{d_tps_c}{d_tps_min} tok/s{'':<6}{NC}  >30 tok/s"
+        f"  {'TPS (worst)':20}  {s_tps_c}{s_tps_min}t/s{'':<4}{NC}  "
+        f"{d_tps_c}{d_tps_min}t/s{'':<4}{NC}  "
+        f"{mp_tps_c}{m_phone_tps}t/s{'':<6}{NC}  "
+        f"{mh_tps_c}{m_helper_tps}t/s{'':<6}{NC}  >30/20"
     )
 
-    vram_c = GREEN if vram_mb <= 20992 else RED
+    vram_c = GREEN if vllm_vram_mb <= 20992 else RED
     print(
-        f"  {'VRAM':20}  {vram_c}{vram_gb:.2f} GB{'':<7}{NC}  "
-        f"{vram_c}{vram_gb:.2f} GB{'':<7}{NC}  <20.5 GB"
+        f"  {'VRAM (vLLM)':20}  {vram_c}{vllm_vram_gb:.2f}GB{'':<4}{NC}  "
+        f"{vram_c}{vllm_vram_gb:.2f}GB{'':<4}{NC}  "
+        f"{vram_c}{vllm_vram_gb:.2f}GB{'':<6}{NC}  "
+        f"{vram_c}{vllm_vram_gb:.2f}GB{'':<6}{NC}  <20.5GB"
     )
 
     print()
@@ -316,23 +460,35 @@ def main():
         and d_ttft_max <= 300
         and s_tps_min >= 30
         and d_tps_min >= 30
-        and vram_mb <= 20992
+        and vllm_vram_mb <= 20992
     )
 
     if all_pass:
-        print(f"  {GREEN}{BOLD}ALL TARGETS MET{NC}")
+        print(f"  {GREEN}{BOLD}2-PHONE TARGETS MET{NC}")
     else:
-        print(f"  {RED}{BOLD}TARGETS NOT MET{NC}")
-        if d_ttft_max > s_ttft_max:
-            print(
-                f"  {YELLOW}Concurrency hiccup: two-user TTFT {d_ttft_max}ms "
-                f"vs single {s_ttft_max}ms (+{d_ttft_max - s_ttft_max}ms){NC}"
-            )
-        if d_tps_min < s_tps_min:
-            print(
-                f"  {YELLOW}Concurrency slowdown: two-user TPS {d_tps_min} "
-                f"vs single {s_tps_min} (-{s_tps_min - d_tps_min} tok/s){NC}"
-            )
+        print(f"  {RED}{BOLD}2-PHONE TARGETS NOT MET{NC}")
+
+    # Mixed workload pass (phone agents meet phone targets, helpers just need to work)
+    mixed_pass = (
+        m_phone_ttft <= 400
+        and m_phone_tps >= 20
+        and len(m_helper_ok) >= 4
+    )
+    if mixed_pass:
+        print(f"  {GREEN}{BOLD}MIXED WORKLOAD (2+2) VIABLE{NC}")
+    else:
+        print(f"  {YELLOW}{BOLD}MIXED WORKLOAD (2+2) NEEDS WORK{NC}")
+
+    if d_ttft_max > s_ttft_max:
+        print(
+            f"  {YELLOW}Concurrency hiccup: two-user TTFT {d_ttft_max}ms "
+            f"vs single {s_ttft_max}ms (+{d_ttft_max - s_ttft_max}ms){NC}"
+        )
+    if d_tps_min < s_tps_min:
+        print(
+            f"  {YELLOW}Concurrency slowdown: two-user TPS {d_tps_min} "
+            f"vs single {s_tps_min} (-{s_tps_min - d_tps_min} tok/s){NC}"
+        )
 
     print(f"\n  Results: {RESULTS_DIR}/")
     print()
