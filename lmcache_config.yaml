@@ -1,0 +1,4 @@
+chunk_size: 256
+local_cpu: false
+local_disk: "file:///kv_cache/"
+max_local_disk_size: 5.0
