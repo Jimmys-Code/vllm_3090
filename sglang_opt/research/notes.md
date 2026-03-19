@@ -695,3 +695,236 @@ Expected impacts:
 - `extra_buffer`: Enables actual prefix caching of GDN states in MambaRadixCache
 
 **Source:** SGLang source code (server_args.py, schedule_batch.py, mamba_radix_cache.py, gdn_backend.py, gdn_triton.py), FLA library (chunk.py for chunk_gated_delta_rule), PyTorch blog (hybrid models + SGLang), Alibaba Cloud blog, Qwen3.5-27B model card/config, SGLang tracking issues #18590 and #20791
+
+---
+
+## Finding 16: Fully-Quantized Qwen3.5-27B — Can ALL Layers Be INT4? — 2026-03-20
+
+### 1. What the Official GPTQ-Int4 Actually Quantizes
+
+The official `Qwen/Qwen3.5-27B-GPTQ-Int4` config (from `/home/a100/vllm_3090/Qwen3.5-27B-GPTQ-Int4/config.json`) has this dynamic exclusion pattern:
+
+```json
+"dynamic": {
+    "lm_head": {},
+    "-:.*attn.*": {},
+    "-:.*shared_expert.*": {},
+    "-:.*mtp.*": {},
+    "-:.*visual.*": {}
+}
+```
+
+The `-:.*attn.*` regex excludes ALL attention-related modules — both the 16 full attention layers (softmax QKV + output projections) AND the 48 GDN/linear attention layers (in_proj_qkv, in_proj_z, in_proj_b, in_proj_a, in_proj_ba, out_proj). Only MLP layers (gate_proj, up_proj, down_proj) are INT4. Result: 28.16 GB on disk instead of the ~14 GB one would expect from a true INT4 model.
+
+### 2. Why Qwen Excludes Attention Layers — Quality, Not Technical Limitation
+
+This is a **deliberate quality decision** by the Qwen team, not a technical limitation of GPTQ/AWQ:
+
+- **Linear attention (GDN) layers are more sensitive to quantization than MLP layers.** Kaitchup's analysis confirmed: "quantizing linear attention is not a problem for shorter sequences" but "the negative effects of quantizing linear-attention layers only show up when generating long sequences" — especially with thinking/reasoning enabled.
+- The GDN delta rule update involves `S_t = g_t * S_{t-1} + k_tilde @ [beta_t * (v_t - (g_t * S_{t-1})^T @ k_tilde)]`. Quantization errors in the gate (g_t), key (k_tilde), and value projections accumulate multiplicatively through the recurrent state across tokens. Unlike MLP layers where each token's computation is independent, GDN errors compound over sequence length.
+- Full attention layers are also excluded because they serve as "precision checkpoints" — they attend to all positions with exact scoring, correcting accumulated errors from the GDN layers. Quantizing these removes the error correction mechanism.
+- The shared_expert is excluded because it runs on EVERY token (unlike routed experts), making it disproportionately important for quality.
+
+### 3. Community Fully-Quantized Variants — They Exist
+
+**cyankiwi/Qwen3.5-27B-AWQ-4bit** — A community AWQ quantization where ALL layers including linear attention are quantized to INT4.
+
+- Quantization method: `compressed-tensors` (llm-compressor), NOT standard AutoAWQ
+- Group size: 32 (vs 128 in official GPTQ), which provides finer granularity to compensate for quantizing sensitive layers
+- Observer: MSE-based (better accuracy than min-max for sensitive layers)
+- Expected model size: ~14-16 GB (roughly half the official GPTQ)
+
+**cyankiwi/Qwen3.5-27B-AWQ-BF16-INT4** — A variant that quantizes everything EXCEPT linear attention (similar to official GPTQ approach but using AWQ/compressed-tensors). Already downloaded locally at `/home/a100/vllm_3090/Qwen3.5-27B-AWQ-BF16-INT4/` (26.09 GB on disk). Its config explicitly lists every `linear_attn.*` module in the `ignore` list (288 individual layer paths).
+
+### 4. SGLang/vLLM Compatibility — MAJOR BLOCKERS
+
+**The cyankiwi/Qwen3.5-27B-AWQ-4bit CANNOT load in SGLang** due to:
+- **Marlin repack alignment error**: Qwen3.5-27B GDN layers have attention head dimensions (size_n=48 or size_n=24) that are not divisible by Marlin's hardcoded tile_n_size=64. This crashes during weight loading with `RuntimeError: size_n = 24 is not divisible by tile_n_size = 64`.
+- This is tracked in SGLang issue #19406. PR #20370 is pending but not merged.
+- The error occurs specifically for the GDN projection matrices: `in_proj_qkv` has output dim related to (16 K heads * 128 + 48 V heads * 128) = 8192, but `in_proj_a` and `in_proj_b` have output dims of 48 and 24 respectively — these fail Marlin alignment.
+
+**vLLM has the same Marlin issue** plus an additional dtype mismatch: `vllm issue #35238` — DeltaNet layers produce float32 while quantized layers expect float16, causing crashes during torch.compile.
+
+**Workaround possibility**: SGLang/vLLM could fall back to a non-Marlin AWQ kernel (e.g., Triton AWQ) for the misaligned layers, but this is not yet implemented.
+
+### 5. Can We Create Our Own Fully-Quantized GPTQ?
+
+**Yes, technically possible** using GPTQModel (ModelCloud/GPTQModel), but with caveats:
+
+**How to quantize with all layers included:**
+```python
+from gptqmodel import GPTQModel, QuantizeConfig
+
+# Remove the attention exclusion — quantize EVERYTHING
+config = QuantizeConfig(
+    bits=4,
+    group_size=128,  # or 32 for better accuracy on sensitive layers
+    desc_act=False,
+    sym=True,
+    damp_percent=0.01,
+    # NO dynamic exclusions — all Linear layers get quantized
+)
+
+model = GPTQModel.from_pretrained(
+    "Qwen/Qwen3.5-27B",
+    quantize_config=config,
+)
+
+# Calibration data — use a diverse text dataset
+# WikiText-2 or C4 are standard; 128-256 samples of 2048 tokens each
+model.quantize(calibration_dataset, batch_size=2)
+model.save_quantized("Qwen3.5-27B-GPTQ-Int4-FullQuant")
+```
+
+**Requirements:**
+- ~80-100 GB GPU VRAM for quantization (the bf16 model + calibration activations must fit in memory)
+- Calibration data: WikiText-2, C4, or Pile — 128-256 samples of 2048+ tokens
+- Time: Several hours on an A100-80GB or H100
+- GPTQModel v1.4+ with Qwen3.5 model support (added 02/28/2026)
+
+**The problem**: Even if we create the GPTQ, the Marlin alignment issue means SGLang/vLLM cannot serve it. The GDN projection matrices have dimensions that don't align with Marlin's tile size. A non-Marlin fallback kernel would be needed.
+
+### 6. Mixed Quantization — INT4 MLP + INT8 Attention
+
+This is the most promising middle ground:
+
+**Option A: GPTQ with per-module bit configs**
+```python
+config = QuantizeConfig(
+    bits=4,
+    group_size=128,
+    dynamic={
+        "+:.*mlp.*": {"bits": 4},           # MLP stays INT4
+        "+:.*attn.*": {"bits": 8},           # Attention gets INT8
+        "-:.*visual.*": {},                   # Skip vision
+        "-:lm_head": {},                      # Skip LM head
+    }
+)
+```
+
+Weight size estimate with INT8 attention:
+- MLP (INT4): ~8.6 GB (same as now)
+- GDN layers (INT8): ~6.5 GB (down from ~13.1 GB bf16)
+- Full attention (INT8): ~1.2 GB (down from ~2.4 GB bf16)
+- LM head + embeds (bf16): ~2.5 GB
+- **Total: ~19-20 GB** (down from ~28 GB, a 30% reduction)
+
+**Option B: rmstxrx/vllm-hybrid-quant approach**
+Someone achieved GPTQ-INT4 experts + FP8 dense layers on Qwen3.5-122B, getting 15 -> 21.5 tok/s. The same principle could apply: INT4 for MLP, FP8 for attention.
+
+**Option C: Use the existing cyankiwi/Qwen3.5-27B-AWQ-4bit but with non-Marlin kernels**
+If SGLang adds Triton AWQ fallback for misaligned dimensions, the fully-quantized model would work immediately. This is the cleanest path.
+
+### 7. The Marlin Alignment Problem — Technical Deep Dive
+
+Marlin is a high-performance CUDA kernel for INT4/INT8 weight-only quantization. It requires weight matrix dimensions to be multiples of its tile size (64 for N dimension). The problematic Qwen3.5-27B GDN projections:
+
+| Projection | Output Dim | Divisible by 64? |
+|-----------|-----------|-------------------|
+| in_proj_qkv | 8192 | YES |
+| in_proj_z | 5120 | YES (80*64) |
+| in_proj_b | 48 | NO (48/64 = 0.75) |
+| in_proj_a | 48 | NO |
+| in_proj_ba | 48 | NO |
+| out_proj | 5120 | YES |
+| Full attn Q proj | 6144 | YES |
+| Full attn K proj | 1024 | YES (16*64) |
+| Full attn V proj | 1024 | YES |
+
+Only `in_proj_a`, `in_proj_b`, and `in_proj_ba` fail — these are the gate/beta projections with output dim 48 (= num_linear_value_heads). These are small matrices but they block loading the entire model.
+
+**Solutions:**
+1. Pad these matrices to 64 and mask the extra outputs (requires kernel changes)
+2. Keep only these 3 projections in bf16 while quantizing everything else (best practical approach)
+3. Wait for SGLang PR #20370 which adds padding support
+
+### 8. Practical Recommendation
+
+**For our A100 setup, the highest-impact approach is:**
+
+1. **Short term (no code changes needed):** Try the existing `cyankiwi/Qwen3.5-27B-AWQ-BF16-INT4` model (already downloaded, 26 GB). It uses the same approach as official GPTQ (MLP-only INT4) but with `compressed-tensors` format. Check if SGLang can load it with `--quantization compressed-tensors` or auto-detection.
+
+2. **Medium term (needs PR #20370 merged):** Download `cyankiwi/Qwen3.5-27B-AWQ-4bit` and wait for Marlin alignment fix. This would cut weight reads from ~28 GB to ~14-16 GB per decode step, potentially doubling TPS.
+
+3. **Custom quant (needs 80GB+ GPU):** Create a GPTQ where only `in_proj_a`, `in_proj_b`, `in_proj_ba` stay bf16 (they are tiny — 48 output dims * 5120 input * 2 bytes = 480 KB each, ~70 MB total across 48 layers). Everything else INT4. This would be ~15 GB total and avoid the Marlin alignment issue.
+
+4. **Quality trade-off:** For our use case (instruct mode with thinking disabled, short outputs), Kaitchup's research suggests quantizing linear attention is fine. The quality degradation only matters for long-sequence generation with thinking enabled.
+
+**Source:** Qwen3.5-27B-GPTQ-Int4 config.json, cyankiwi HuggingFace repos, Kaitchup Substack analysis, SGLang issue #19406, vLLM issue #35238, GPTQModel GitHub, NVIDIA forums (rmstxrx/vllm-hybrid-quant)
+
+---
+
+## Finding 17: Complete Survey of Qwen3.5-27B Quantized Variants — 2026-03-20
+
+### Goal: Find a model with LOWER effective weight size than our current GPTQ-Int4 (~28 GB effective weights)
+
+### All Available Quantized Models
+
+| # | Model | Quant Method | Weight Size | Fits A100 40GB? | SGLang Compatible? | Status |
+|---|-------|-------------|-------------|-----------------|-------------------|--------|
+| 1 | **Qwen/Qwen3.5-27B-FP8** (official) | FP8 (block 128) | ~30.9 GB | Tight (~9 GB left) | YES (official SGLang support) | VIABLE but LARGER than GPTQ |
+| 2 | **Qwen/Qwen3.5-27B-GPTQ-Int4** (official, current) | GPTQ INT4 MLP-only | ~30.3 GB disk / ~28 GB effective | YES | YES | CURRENT MODEL |
+| 3 | **cyankiwi/Qwen3.5-27B-AWQ-BF16-INT4** | AWQ INT4 MLP-only | ~26 GB | YES | BROKEN (Marlin #19406) | DOWNLOADED LOCALLY |
+| 4 | **cyankiwi/Qwen3.5-27B-AWQ-4bit** | AWQ INT4 ALL layers | ~14-16 GB | YES (plenty room) | BROKEN (Marlin #19406) | BEST IF FIX LANDS |
+| 5 | **kaitchup/Qwen3.5-27B-NVFP4** | NVFP4 | ~19 GB | YES | NO (requires Blackwell SM120+) | NOT USABLE ON A100 |
+| 6 | **surogate/Qwen3.5-27B-NVFP4** | NVFP4 | ~19 GB | YES | NO (requires Blackwell SM120+) | NOT USABLE ON A100 |
+| 7 | **bartowski/Qwen_Qwen3.5-27B-GGUF** | GGUF (102 variants) | ~8-28 GB depending on quant | YES | LIMITED (SGLang GGUF support is experimental) | NOT RECOMMENDED |
+| 8 | **lmstudio-community/Qwen3.5-27B-GGUF** | GGUF | Various | YES | LIMITED | NOT RECOMMENDED |
+| 9 | **mrhuseyn4/qwen3.5-27b-mxfp4** | NF4/bitsandbytes | Unknown | Likely | NO (bitsandbytes not SGLang-compatible) | NOT USABLE |
+| 10 | **mlx-community/Qwen3.5-27B-GPTQ-Int4** | MLX format | ~30 GB | N/A | NO (Apple MLX only) | NOT USABLE |
+
+### Key Analysis
+
+**1. Qwen/Qwen3.5-27B-FP8 (official)**
+- HuggingFace: `Qwen/Qwen3.5-27B-FP8`
+- Method: Fine-grained FP8 quantization with block size 128
+- ALL layers quantized uniformly to FP8 (including attention)
+- Weight size: ~30.9 GB (LARGER than GPTQ-Int4's 30.3 GB on disk, but similar effective weight reads)
+- **Critical issue for A100**: 30.9 GB weights + GDN state (~2.5 GB float32 or ~1.3 GB float16) + KV cache = barely fits 40 GB
+- With `--context-length 12000` and 5 concurrent users, KV cache is small (~3 GB), so total ~35-36 GB — fits but very tight
+- **ADVANTAGE over GPTQ**: Uniform FP8 means ALL weight reads are 1 byte/param, not the mixed INT4+BF16 of GPTQ. Effective weight reads per decode step would be ~27 GB (all FP8) vs ~28 GB (mixed INT4+BF16)
+- **DISADVANTAGE**: Barely any VRAM headroom; less room for cache than GPTQ
+- SGLang command: `python -m sglang.launch_server --model-path Qwen/Qwen3.5-27B-FP8 --port 30000 --mem-fraction-static 0.8 --context-length 12000 --reasoning-parser qwen3`
+- Download: `huggingface-cli download Qwen/Qwen3.5-27B-FP8 --local-dir /home/a100/vllm_3090/Qwen3.5-27B-FP8`
+
+**2. cyankiwi/Qwen3.5-27B-AWQ-4bit (fully quantized)**
+- This is the BEST option if the Marlin bug (#19406) gets fixed
+- ALL layers INT4 including GDN attention projections
+- ~14-16 GB weights — would leave 20+ GB for KV cache and GDN state
+- Effective weight reads per decode: ~14-16 GB (vs 28 GB current) = potential 1.75-2x TPS improvement
+- BLOCKED by SGLang Marlin alignment bug (PR #20370 still open as of March 2026)
+- vLLM also crashes on this model (issue #35743)
+- Download: `huggingface-cli download cyankiwi/Qwen3.5-27B-AWQ-4bit --local-dir /home/a100/vllm_3090/Qwen3.5-27B-AWQ-4bit`
+
+**3. NVFP4 variants (kaitchup, surogate)**
+- ~19 GB weights, excellent compression
+- **NOT USABLE**: NVFP4 requires Blackwell GPUs (SM120+). A100 is SM80. The FP4 tensor cores are a Blackwell hardware feature.
+- SGLang does support NVFP4 but only on Blackwell hardware
+
+**4. GGUF variants**
+- SGLang has experimental GGUF support (added in recent PRs) but it's not production-ready
+- Would need significant testing and may lack hybrid GDN model support
+- Not recommended for our optimization target
+
+**5. No W4A16 compressed-tensors variant exists for Qwen3.5-27B**
+- RedHatAI has W4A16 for Qwen3 (8B, 4B) but NOT for Qwen3.5-27B
+- llm-compressor could theoretically create one, but nobody has published it
+- SGLang supports compressed-tensors format
+
+### Verdict
+
+**None of the available quantized models provide LOWER effective weight size than our current GPTQ-Int4 AND work on SGLang on A100.**
+
+The fundamental problem: our GPTQ-Int4 keeps attention layers (~15.4 GB) in BF16, and the only model that quantizes those layers (cyankiwi AWQ-4bit at ~14-16 GB) is blocked by the Marlin alignment bug in SGLang.
+
+**Ranked options:**
+
+1. **WAIT for SGLang PR #20370** (Marlin alignment fix), then use `cyankiwi/Qwen3.5-27B-AWQ-4bit` (~14-16 GB). This would be transformative — potentially doubling TPS.
+
+2. **Try Qwen/Qwen3.5-27B-FP8** — similar effective weight reads (~27 GB vs ~28 GB) but uniform FP8 may have better kernel efficiency since there's no mixed-precision dequantization overhead. Worth testing for potential ~10-15% TPS improvement from cleaner memory access patterns. Very tight on VRAM though.
+
+3. **Custom re-quantization** — Create a GPTQ where everything is INT4 EXCEPT the 3 tiny gate projections (in_proj_a, in_proj_b, in_proj_ba) that fail Marlin alignment. Total ~15 GB. Requires 80GB+ GPU for quantization.
+
+4. **Stick with current GPTQ-Int4** and focus on speculative decoding (NEXTN) for TPS improvement instead.
+
+**Source:** HuggingFace model search, web search for all quantization variants, SGLang docs, NVIDIA NVFP4 blog, kaitchup Substack, cyankiwi HuggingFace repos, SGLang GitHub issues
