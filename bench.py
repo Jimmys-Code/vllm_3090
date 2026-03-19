@@ -1,345 +1,697 @@
 #!/usr/bin/env python3
-"""
-vLLM Concurrency Benchmark
-Tests: warmup → single user (3 msgs) → two users simultaneous (3 msgs each)
-Targets: <20.5GB VRAM | <300ms TTFT | >30 TPS | 12k ctx | ~7-8k sys prompt
-"""
+"""CLI concurrency benchmark — mirrors web_conc.py autorun with rich live display."""
 
+import subprocess
 import json
 import time
-import subprocess
-import sys
-import os
 import threading
-from pathlib import Path
-from urllib.request import Request, urlopen
+import queue
+import random
+import statistics
+import argparse
+from datetime import datetime, timezone
 
-API_URL = os.environ.get("API_URL", "http://localhost:8000")
-MODEL = "cyankiwi/Qwen3.5-27B-AWQ-4bit"
-MAX_TOKENS = 200
-TEMPERATURE = 0.7
+from rich.console import Console
+from rich.table import Table
+from rich.live import Live
+from rich.layout import Layout
+from rich.panel import Panel
+from rich.text import Text
+from rich.columns import Columns
+from rich import box
 
-SCRIPT_DIR = Path(__file__).parent
-SYSTEM_PROMPT = (SCRIPT_DIR / "system_prompt.txt").read_text()
-RESULTS_DIR = SCRIPT_DIR / "benchmark_results"
-RESULTS_DIR.mkdir(exist_ok=True)
+console = Console()
 
-# Colors
-RED = "\033[0;31m"
-GREEN = "\033[0;32m"
-YELLOW = "\033[1;33m"
-CYAN = "\033[0;36m"
-BOLD = "\033[1m"
-NC = "\033[0m"
+# ── Config ───────────────────────────────────────────────────────────────────
 
-PROMPTS = [
-    "What are your office hours?",
-    "How much does a heat pump cost?",
-    "Do you install on the Atherton Tablelands?",
-    "What panels do you sell?",
-    "How do I connect my SMA inverter to wifi?",
-    "What is the shutdown procedure for my solar system?",
-    "Do you offer payment plans?",
-    "What is the warranty on the Stiebel Eltron heat pump?",
-    "Can you clean my solar panels?",
-    "Do you ship to Papua New Guinea?",
+DEFAULT_CONFIG = {
+    "api_url": "http://localhost:8000/v1/chat/completions",
+    "model": "",
+    "system_prompt": "Keep all responses less than 2 sentences.",
+    "temperature": 0.7,
+    "max_tokens": 4096,
+    "enable_thinking": False,
+}
+
+PUNCTUATION = set(".,;:!?")
+
+SAMPLE_MESSAGES = [
+    "What is the capital of France?",
+    "Explain quantum computing in simple terms.",
+    "Write a short poem about the ocean.",
+    "What are the main differences between Python and JavaScript?",
+    "Summarize the plot of Romeo and Juliet.",
+    "How does photosynthesis work?",
+    "What is the meaning of life?",
+    "Explain how a car engine works.",
+    "What are three interesting facts about space?",
+    "Describe the water cycle in detail.",
+    "What is machine learning?",
+    "How do vaccines work?",
+    "Explain the theory of relativity simply.",
+    "What causes earthquakes?",
+    "How does the internet work?",
+    "What are the benefits of meditation?",
+    "Explain blockchain technology.",
+    "What is the greenhouse effect?",
+    "How do airplanes fly?",
+    "What is the history of the printing press?",
 ]
 
+# ── TTFT color thresholds (ms) ───────────────────────────────────────────────
 
-def get_vram_mb():
-    try:
-        out = subprocess.check_output(
-            ["nvidia-smi", "--query-gpu=memory.used", "--format=csv,noheader,nounits"],
-            text=True,
-        ).strip()
-        return int(out.split("\n")[0].strip())
-    except Exception:
-        return 0
+TTFT_GREEN = 300
+TTFT_YELLOW = 600
+TTFT_ORANGE = 1000
 
 
-def get_vram_gb():
-    return get_vram_mb() / 1024
+def ttft_color(ttft_s):
+    if ttft_s is None:
+        return "dim"
+    ms = ttft_s * 1000
+    if ms < TTFT_GREEN:
+        return "green"
+    if ms < TTFT_YELLOW:
+        return "yellow"
+    if ms < TTFT_ORANGE:
+        return "dark_orange"
+    return "red"
 
 
-def send_request(prompt: str, label: str) -> dict:
-    """Send a streaming request and measure TTFT, TPS, etc."""
-    payload = json.dumps({
-        "model": MODEL,
-        "messages": [
-            {"role": "system", "content": SYSTEM_PROMPT},
-            {"role": "user", "content": prompt},
-        ],
-        "max_tokens": MAX_TOKENS,
-        "temperature": TEMPERATURE,
-        "stream": True,
-        "chat_template_kwargs": {"enable_thinking": False},
-    })
-
-    req = Request(
-        f"{API_URL}/v1/chat/completions",
-        data=payload.encode(),
-        headers={"Content-Type": "application/json"},
-    )
-
-    t_start = time.monotonic()
-    first_token_t = None
-    token_count = 0
-    status = "FAIL"
-
-    try:
-        resp = urlopen(req, timeout=120)
-        buf = b""
-        while True:
-            chunk = resp.read(1)
-            if not chunk:
-                break
-            buf += chunk
-            if chunk == b"\n":
-                line = buf.decode("utf-8", errors="replace").strip()
-                buf = b""
-                if not line.startswith("data: "):
-                    continue
-                data = line[6:]
-                if data == "[DONE]":
-                    break
-                try:
-                    obj = json.loads(data)
-                    content = (
-                        obj.get("choices", [{}])[0]
-                        .get("delta", {})
-                        .get("content", "")
-                    )
-                    if content:
-                        if first_token_t is None:
-                            first_token_t = time.monotonic()
-                        token_count += 1
-                except json.JSONDecodeError:
-                    pass
-
-        t_end = time.monotonic()
-        if first_token_t is not None:
-            status = "OK"
-    except Exception as e:
-        t_end = time.monotonic()
-        print(f"  ERROR ({label}): {e}", file=sys.stderr)
-
-    if status == "OK":
-        ttft_ms = int((first_token_t - t_start) * 1000)
-        gen_s = t_end - first_token_t
-        gen_ms = int(gen_s * 1000)
-        total_ms = int((t_end - t_start) * 1000)
-        tps = token_count / gen_s if gen_s > 0 else 0
-    else:
-        ttft_ms = -1
-        gen_ms = 0
-        total_ms = int((t_end - t_start) * 1000)
-        tps = 0
-
-    return {
-        "label": label,
-        "ttft_ms": ttft_ms,
-        "gen_ms": gen_ms,
-        "total_ms": total_ms,
-        "tokens": token_count,
-        "tps": round(tps, 1),
-        "status": status,
-    }
+def tps_color(tps):
+    if tps >= 35:
+        return "green"
+    if tps >= 30:
+        return "yellow"
+    if tps >= 20:
+        return "dark_orange"
+    return "red"
 
 
-def send_3_sequential(prefix: str, offset: int = 0) -> list:
-    """Send 3 messages back-to-back, return list of results."""
-    results = []
-    for i in range(3):
-        idx = (offset + i) % len(PROMPTS)
-        r = send_request(PROMPTS[idx], f"{prefix}_msg{i+1}")
-        results.append(r)
-    return results
+# ── Bot ──────────────────────────────────────────────────────────────────────
+
+class Bot:
+    def __init__(self, bot_id, config):
+        self.bot_id = bot_id
+        self.config = config
+        self.messages = []
+        self.msg_queue = queue.Queue()
+        self.metrics = []
+        self.message_seq = 0
+        self.lock = threading.Lock()
+        self.alive = True
+        self.status = "idle"
+        self.current_content = ""
+
+    def stop(self):
+        self.alive = False
+        self.msg_queue.put(None)
 
 
-def print_results(results: list):
-    print(
-        f"\n  {CYAN}{'Label':<12}  {'TTFT':<8}  {'GenTime':<8}  {'Total':<8}  {'Toks':<6}  {'TPS':<8}  {'Status'}{NC}"
-    )
-    print("  " + "─" * 66)
-    for r in results:
-        if r["status"] == "OK":
-            color = GREEN if r["ttft_ms"] <= 300 else RED
-        else:
-            color = RED
-        print(
-            f"  {color}{r['label']:<12}  {r['ttft_ms']}ms{'':<4}  {r['gen_ms']}ms{'':<4}  "
-            f"{r['total_ms']}ms{'':<4}  {r['tokens']:<6}  {r['tps']}t/s{'':<3}  {r['status']}{NC}"
+def bot_worker(bot, on_metric):
+    """Dedicated thread per bot — processes queued messages sequentially."""
+    while bot.alive:
+        try:
+            item = bot.msg_queue.get(timeout=1)
+        except queue.Empty:
+            continue
+        if item is None:
+            break
+
+        user_text, enqueue_time = item
+        bot.message_seq += 1
+        seq = bot.message_seq
+        queue_wait = time.perf_counter() - enqueue_time
+
+        bot.messages.append({"role": "user", "content": user_text})
+        bot.status = "generating"
+        bot.current_content = ""
+
+        # Build API payload
+        api_messages = []
+        sys_prompt = bot.config.get("system_prompt", "")
+        if sys_prompt:
+            api_messages.append({"role": "system", "content": sys_prompt})
+        api_messages.extend({"role": m["role"], "content": m["content"]} for m in bot.messages)
+
+        payload = json.dumps({
+            "model": bot.config["model"],
+            "messages": api_messages,
+            "max_tokens": bot.config["max_tokens"],
+            "temperature": bot.config["temperature"],
+            "stream": True,
+            "stream_options": {"include_usage": True},
+            "chat_template_kwargs": {"enable_thinking": bot.config["enable_thinking"]},
+        })
+
+        api_url = bot.config["api_url"]
+        curl_args = ["curl", "-s", "-N", api_url,
+                     "-H", "Content-Type: application/json",
+                     "-d", payload]
+        if api_url.startswith("https"):
+            curl_args.insert(3, "-k")
+
+        t_start = time.perf_counter()
+        timestamp_iso = datetime.now(timezone.utc).isoformat()
+        t_first_token = None
+        t_first_punct = None
+        usage_data = None
+        content_text = ""
+        thinking_text = ""
+
+        try:
+            proc = subprocess.Popen(curl_args, stdout=subprocess.PIPE,
+                                    stderr=subprocess.PIPE, text=True)
+            buf = ""
+            for chunk in iter(lambda: proc.stdout.read(1), ""):
+                buf += chunk
+                while "\n" in buf:
+                    line, buf = buf.split("\n", 1)
+                    line = line.strip()
+                    if not line or not line.startswith("data: "):
+                        continue
+                    data = line[6:]
+                    if data == "[DONE]":
+                        break
+                    try:
+                        obj = json.loads(data)
+                        if obj.get("usage"):
+                            usage_data = obj["usage"]
+
+                        choices = obj.get("choices", [])
+                        if not choices:
+                            continue
+                        delta = choices[0].get("delta", {})
+
+                        rc = delta.get("reasoning_content") or ""
+                        if rc:
+                            if t_first_token is None:
+                                t_first_token = time.perf_counter()
+                            thinking_text += rc
+
+                        c = delta.get("content") or ""
+                        if c:
+                            if t_first_token is None:
+                                t_first_token = time.perf_counter()
+                            if t_first_punct is None and any(ch in PUNCTUATION for ch in c):
+                                t_first_punct = time.perf_counter()
+                            content_text += c
+                            bot.current_content = content_text
+                    except (json.JSONDecodeError, KeyError):
+                        continue
+            proc.wait()
+        except Exception as e:
+            content_text = f"Error: {e}"
+
+        t_end = time.perf_counter()
+
+        # Compute metrics
+        ttft = (t_first_token - t_start) if t_first_token else None
+        ttfp = (t_first_punct - t_start) if t_first_punct else None
+        total_dur = t_end - t_start
+        gen_dur = (t_end - t_first_token) if t_first_token else None
+
+        prompt_tokens = 0
+        completion_tokens = 0
+        total_tokens = 0
+        tps = 0.0
+
+        if usage_data:
+            prompt_tokens = usage_data.get("prompt_tokens", 0)
+            completion_tokens = usage_data.get("completion_tokens", 0)
+            total_tokens = usage_data.get("total_tokens", prompt_tokens + completion_tokens)
+            if completion_tokens > 0 and gen_dur and gen_dur > 0:
+                tps = completion_tokens / gen_dur
+
+        metric = {
+            "bot_id": bot.bot_id,
+            "message_seq": seq,
+            "timestamp": timestamp_iso,
+            "ttft_s": round(ttft, 4) if ttft is not None else None,
+            "ttfp_s": round(ttfp, 4) if ttfp is not None else None,
+            "total_duration_s": round(total_dur, 4),
+            "generation_duration_s": round(gen_dur, 4) if gen_dur is not None else None,
+            "conv_size_tokens": prompt_tokens,
+            "completion_tokens": completion_tokens,
+            "total_tokens": total_tokens,
+            "tokens_per_second": round(tps, 2),
+            "queue_wait_s": round(queue_wait, 4),
+            "question": user_text[:60],
+        }
+
+        with bot.lock:
+            bot.metrics.append(metric)
+
+        bot.messages.append({"role": "assistant", "content": content_text})
+        bot.status = "idle"
+        bot.current_content = ""
+
+        on_metric(metric)
+
+
+# ── Display ──────────────────────────────────────────────────────────────────
+
+class BenchDisplay:
+    def __init__(self, bots, duration_s):
+        self.bots = bots
+        self.duration_s = duration_s
+        self.all_metrics = []
+        self.lock = threading.Lock()
+        self.start_time = time.perf_counter()
+        self.finished = False
+
+    def on_metric(self, metric):
+        with self.lock:
+            self.all_metrics.append(metric)
+
+    def elapsed(self):
+        return time.perf_counter() - self.start_time
+
+    def remaining(self):
+        return max(0, self.duration_s - self.elapsed())
+
+    def build_header(self):
+        elapsed = self.elapsed()
+        remaining = self.remaining()
+        total_msgs = len(self.all_metrics)
+        pct = min(100, (elapsed / self.duration_s) * 100)
+
+        bar_width = 30
+        filled = int(bar_width * pct / 100)
+        bar = "█" * filled + "░" * (bar_width - filled)
+
+        status = "FINISHED" if self.finished else "RUNNING"
+        status_color = "green" if self.finished else "cyan"
+
+        header = Text()
+        header.append(f" [{status}] ", style=f"bold {status_color}")
+        header.append(f"{bar} ", style="blue")
+        header.append(f"{pct:.0f}% ", style="bold white")
+        header.append(f"| {elapsed:.0f}s / {self.duration_s}s ", style="dim")
+        header.append(f"| {total_msgs} msgs", style="bold yellow")
+        return Panel(header, title="Concurrency Benchmark", border_style="blue")
+
+    def build_bot_status(self):
+        table = Table(box=box.SIMPLE_HEAVY, expand=True, show_edge=False)
+        table.add_column("Bot", style="bold", width=8)
+        table.add_column("Status", width=12)
+        table.add_column("Msgs", justify="right", width=5)
+        table.add_column("Last TTFT", justify="right", width=10)
+        table.add_column("Last TPS", justify="right", width=10)
+        table.add_column("Conv Size", justify="right", width=10)
+        table.add_column("Queue", justify="right", width=6)
+
+        for bot in self.bots:
+            color = ["blue", "magenta", "red", "green", "yellow", "cyan", "bright_magenta", "bright_green"][
+                int(bot.bot_id.split("_")[1]) % 8
+            ]
+            with bot.lock:
+                metrics = list(bot.metrics)
+
+            last = metrics[-1] if metrics else None
+            status_style = "bold cyan" if bot.status == "generating" else "dim"
+
+            ttft_str = "—"
+            ttft_style = "dim"
+            tps_str = "—"
+            tps_style = "dim"
+
+            if last:
+                if last["ttft_s"] is not None:
+                    ttft_str = f"{last['ttft_s']*1000:.0f}ms"
+                    ttft_style = ttft_color(last["ttft_s"])
+                if last["tokens_per_second"] > 0:
+                    tps_str = f"{last['tokens_per_second']:.1f}"
+                    tps_style = tps_color(last["tokens_per_second"])
+
+            table.add_row(
+                Text(bot.bot_id, style=f"bold {color}"),
+                Text(bot.status, style=status_style),
+                str(len(metrics)),
+                Text(ttft_str, style=ttft_style),
+                Text(tps_str, style=tps_style),
+                f"{last['conv_size_tokens']:,}" if last else "—",
+                str(bot.msg_queue.qsize()),
+            )
+
+        return Panel(table, title="Bot Status", border_style="cyan")
+
+    def build_summary(self):
+        with self.lock:
+            metrics = list(self.all_metrics)
+
+        if not metrics:
+            return Panel(Text("Waiting for data...", style="dim"), title="Summary", border_style="yellow")
+
+        ttfts = [m["ttft_s"] for m in metrics if m["ttft_s"] is not None]
+        ttfps = [m["ttfp_s"] for m in metrics if m["ttfp_s"] is not None]
+        tpss = [m["tokens_per_second"] for m in metrics if m["tokens_per_second"] > 0]
+        max_conv = max((m["conv_size_tokens"] for m in metrics), default=0)
+        total_compl = sum(m["completion_tokens"] for m in metrics)
+
+        grid = Table(box=None, expand=True, show_header=False, padding=(0, 2))
+        grid.add_column(ratio=1)
+        grid.add_column(ratio=1)
+        grid.add_column(ratio=1)
+
+        def stat_block(label, values, color_fn=None):
+            if not values:
+                return Text(f"{label}\n—", style="dim")
+            avg = statistics.mean(values)
+            mn = min(values)
+            mx = max(values)
+            t = Text()
+            t.append(f"{label}\n", style="bold white")
+            avg_style = color_fn(avg) if color_fn else "white"
+            t.append(f"avg: {avg:.3f}  ", style=avg_style)
+            t.append(f"min: {mn:.3f}  ", style="dim")
+            t.append(f"max: {mx:.3f}", style="dim")
+            if len(values) >= 2:
+                p50 = statistics.median(values)
+                t.append(f"\np50: {p50:.3f}", style="dim")
+            if len(values) >= 20:
+                q = statistics.quantiles(values, n=20)
+                t.append(f"  p95: {q[-1]:.3f}", style="dim")
+            return t
+
+        grid.add_row(
+            stat_block("TTFT (s)", ttfts, ttft_color),
+            stat_block("TTFP (s)", ttfps),
+            stat_block("Tok/s", tpss, tps_color),
         )
 
+        tokens_text = Text()
+        tokens_text.append("Tokens\n", style="bold white")
+        tokens_text.append(f"max conv: {max_conv:,}  ", style="dim")
+        tokens_text.append(f"completion: {total_compl:,}", style="dim")
 
-def save_results(results: list, filename: str):
-    path = RESULTS_DIR / filename
-    with open(path, "w") as f:
-        for r in results:
-            f.write(
-                f"{r['label']} {r['ttft_ms']} {r['gen_ms']} {r['total_ms']} "
-                f"{r['tokens']} {r['tps']} {r['status']}\n"
+        grid.add_row(tokens_text, Text(), Text())
+
+        return Panel(grid, title="Summary", border_style="yellow")
+
+    def build_recent_log(self):
+        with self.lock:
+            recent = list(self.all_metrics[-15:])
+
+        table = Table(box=box.SIMPLE, expand=True, show_edge=False)
+        table.add_column("Bot", width=7)
+        table.add_column("Seq", justify="right", width=4)
+        table.add_column("TTFT", justify="right", width=9)
+        table.add_column("TTFP", justify="right", width=9)
+        table.add_column("Tok/s", justify="right", width=7)
+        table.add_column("Conv", justify="right", width=7)
+        table.add_column("C.Tok", justify="right", width=7)
+        table.add_column("Dur", justify="right", width=8)
+        table.add_column("Question", max_width=40, no_wrap=True)
+
+        for m in recent:
+            color = ["blue", "magenta", "red", "green", "yellow", "cyan"][
+                int(m["bot_id"].split("_")[1]) % 6
+            ]
+            ttft_str = f"{m['ttft_s']*1000:.0f}ms" if m["ttft_s"] is not None else "—"
+            ttfp_str = f"{m['ttfp_s']*1000:.0f}ms" if m["ttfp_s"] is not None else "—"
+            tps_str = f"{m['tokens_per_second']:.1f}" if m["tokens_per_second"] > 0 else "—"
+
+            table.add_row(
+                Text(m["bot_id"], style=f"bold {color}"),
+                str(m["message_seq"]),
+                Text(ttft_str, style=ttft_color(m["ttft_s"])),
+                Text(ttfp_str, style=ttft_color(m["ttfp_s"])),
+                Text(tps_str, style=tps_color(m["tokens_per_second"]) if m["tokens_per_second"] > 0 else "dim"),
+                str(m["conv_size_tokens"]),
+                str(m["completion_tokens"]),
+                f"{m['total_duration_s']:.1f}s",
+                m.get("question", "")[:40],
             )
 
+        return Panel(table, title="Recent Messages", border_style="green")
+
+    def render(self):
+        layout = Layout()
+        layout.split_column(
+            Layout(name="header", size=3),
+            Layout(name="middle", size=10),
+            Layout(name="bottom"),
+        )
+        layout["middle"].split_row(
+            Layout(name="bots", ratio=1),
+            Layout(name="summary", ratio=1),
+        )
+
+        layout["header"].update(self.build_header())
+        layout["bots"].update(self.build_bot_status())
+        layout["summary"].update(self.build_summary())
+        layout["bottom"].update(self.build_recent_log())
+
+        return layout
+
+
+# ── Final Report ─────────────────────────────────────────────────────────────
+
+def print_final_report(display):
+    console.print()
+    console.rule("[bold green]BENCHMARK COMPLETE[/]", style="green")
+    console.print()
+
+    metrics = display.all_metrics
+    if not metrics:
+        console.print("[red]No data collected![/]")
+        return
+
+    ttfts = [m["ttft_s"] for m in metrics if m["ttft_s"] is not None]
+    ttfps = [m["ttfp_s"] for m in metrics if m["ttfp_s"] is not None]
+    tpss = [m["tokens_per_second"] for m in metrics if m["tokens_per_second"] > 0]
+    max_conv = max((m["conv_size_tokens"] for m in metrics), default=0)
+    total_compl = sum(m["completion_tokens"] for m in metrics)
+    total_dur = display.elapsed()
+
+    # Summary table
+    summary = Table(title="Final Summary", box=box.DOUBLE_EDGE, border_style="green", expand=False)
+    summary.add_column("Metric", style="bold")
+    summary.add_column("Avg", justify="right")
+    summary.add_column("Min", justify="right")
+    summary.add_column("P50", justify="right")
+    summary.add_column("P95", justify="right")
+    summary.add_column("Max", justify="right")
+
+    def row(label, vals, fmt=".3f", color_fn=None):
+        if not vals:
+            summary.add_row(label, "—", "—", "—", "—", "—")
+            return
+        avg = statistics.mean(vals)
+        mn = min(vals)
+        mx = max(vals)
+        p50 = statistics.median(vals) if len(vals) >= 2 else avg
+        p95 = statistics.quantiles(vals, n=20)[-1] if len(vals) >= 20 else mx
+
+        def styled(v):
+            s = f"{v:{fmt}}"
+            if color_fn:
+                return f"[{color_fn(v)}]{s}[/]"
+            return s
+
+        summary.add_row(label, styled(avg), styled(mn), styled(p50), styled(p95), styled(mx))
+
+    row("TTFT (s)", ttfts, ".3f", ttft_color)
+    row("TTFP (s)", ttfps, ".3f")
+    row("Tok/s", tpss, ".1f", tps_color)
+
+    console.print(summary)
+    console.print()
+
+    # Totals
+    totals = Table(title="Totals", box=box.SIMPLE_HEAVY, expand=False)
+    totals.add_column("", style="bold")
+    totals.add_column("Value", justify="right")
+    totals.add_row("Total Messages", str(len(metrics)))
+    totals.add_row("Total Duration", f"{total_dur:.1f}s")
+    totals.add_row("Max Conv Size", f"{max_conv:,}")
+    totals.add_row("Completion Tokens", f"{total_compl:,}")
+    totals.add_row("Msgs/min", f"{len(metrics) / (total_dur / 60):.1f}")
+    console.print(totals)
+    console.print()
+
+    # Per-bot breakdown
+    by_bot = {}
+    for m in metrics:
+        by_bot.setdefault(m["bot_id"], []).append(m)
+
+    bot_table = Table(title="Per-Bot Breakdown", box=box.SIMPLE_HEAVY, expand=False)
+    bot_table.add_column("Bot", style="bold")
+    bot_table.add_column("Msgs", justify="right")
+    bot_table.add_column("Avg TTFT", justify="right")
+    bot_table.add_column("Avg TPS", justify="right")
+    bot_table.add_column("Max Conv", justify="right")
+    bot_table.add_column("Compl Tok", justify="right")
+
+    for bid in sorted(by_bot.keys()):
+        bm = by_bot[bid]
+        bt = [m["ttft_s"] for m in bm if m["ttft_s"] is not None]
+        btps = [m["tokens_per_second"] for m in bm if m["tokens_per_second"] > 0]
+        avg_ttft = statistics.mean(bt) if bt else 0
+        avg_tps = statistics.mean(btps) if btps else 0
+        bp = max((m["conv_size_tokens"] for m in bm), default=0)
+        bc = sum(m["completion_tokens"] for m in bm)
+        color = ["blue", "magenta", "red", "green", "yellow", "cyan"][int(bid.split("_")[1]) % 6]
+        bot_table.add_row(
+            Text(bid, style=f"bold {color}"),
+            str(len(bm)),
+            Text(f"{avg_ttft:.3f}s", style=ttft_color(avg_ttft)),
+            Text(f"{avg_tps:.1f}", style=tps_color(avg_tps)),
+            f"{bp:,}",
+            f"{bc:,}",
+        )
+
+    console.print(bot_table)
+    console.print()
+
+    # Full message log
+    log_table = Table(title="Full Message Log", box=box.SIMPLE, expand=True)
+    log_table.add_column("Bot", width=7)
+    log_table.add_column("Seq", justify="right", width=4)
+    log_table.add_column("TTFT", justify="right", width=9)
+    log_table.add_column("TTFP", justify="right", width=9)
+    log_table.add_column("Tok/s", justify="right", width=7)
+    log_table.add_column("Conv", justify="right", width=7)
+    log_table.add_column("C.Tok", justify="right", width=7)
+    log_table.add_column("Dur", justify="right", width=8)
+    log_table.add_column("QWait", justify="right", width=8)
+    log_table.add_column("Time", width=9)
+
+    sorted_metrics = sorted(metrics, key=lambda m: m["timestamp"])
+    for m in sorted_metrics:
+        color = ["blue", "magenta", "red", "green", "yellow", "cyan"][int(m["bot_id"].split("_")[1]) % 6]
+        ttft_str = f"{m['ttft_s']*1000:.0f}ms" if m["ttft_s"] is not None else "—"
+        ttfp_str = f"{m['ttfp_s']*1000:.0f}ms" if m["ttfp_s"] is not None else "—"
+        tps_str = f"{m['tokens_per_second']:.1f}" if m["tokens_per_second"] > 0 else "—"
+
+        log_table.add_row(
+            Text(m["bot_id"], style=f"bold {color}"),
+            str(m["message_seq"]),
+            Text(ttft_str, style=ttft_color(m["ttft_s"])),
+            Text(ttfp_str, style=ttft_color(m["ttfp_s"])),
+            Text(tps_str, style=tps_color(m["tokens_per_second"]) if m["tokens_per_second"] > 0 else "dim"),
+            str(m["conv_size_tokens"]),
+            str(m["completion_tokens"]),
+            f"{m['total_duration_s']:.1f}s",
+            f"{m['queue_wait_s']:.2f}s",
+            m["timestamp"][11:19],
+        )
+
+    console.print(log_table)
+
+    # VRAM
+    try:
+        vram = subprocess.check_output(
+            ["nvidia-smi", "--query-gpu=memory.used,memory.total", "--format=csv,noheader,nounits"],
+            text=True,
+        ).strip()
+        used, total = vram.split(", ")
+        console.print(f"\n[bold]VRAM:[/] {int(used)/1024:.2f} GB / {int(total)/1024:.2f} GB")
+    except Exception:
+        pass
+
+    console.print()
+
+
+# ── Main ─────────────────────────────────────────────────────────────────────
 
 def main():
-    print(f"{BOLD}═══════════════════════════════════════════════════════{NC}")
-    print(f"{BOLD}  vLLM Benchmark — Single User vs Two Users{NC}")
-    print(f"{BOLD}═══════════════════════════════════════════════════════{NC}")
-    print()
-    print(f"  Model:           {MODEL}")
-    words = len(SYSTEM_PROMPT.split())
-    print(f"  System prompt:   ~{int(words * 1.3)} tokens ({words} words)")
-    print(f"  Max new tokens:  {MAX_TOKENS}")
-    print(f"  Server:          {API_URL}")
-    print()
-    print(f"{BOLD}Targets:{NC}")
-    print(f"  TTFT  < 300 ms")
-    print(f"  TPS   > 30 tok/s")
-    print(f"  VRAM  < 20.5 GB")
-    print()
-    print(f"  VRAM now: {BOLD}{get_vram_gb():.2f} GB{NC}")
+    parser = argparse.ArgumentParser(description="CLI Concurrency Benchmark")
+    parser.add_argument("-n", "--num-bots", type=int, default=5, help="Number of concurrent bots (default: 5)")
+    parser.add_argument("-d", "--duration", type=int, default=120, help="Duration in seconds (default: 120)")
+    parser.add_argument("--url", type=str, default=DEFAULT_CONFIG["api_url"], help="API URL")
+    parser.add_argument("--model", type=str, default="", help="Model name")
+    parser.add_argument("--system-prompt", type=str, default=DEFAULT_CONFIG["system_prompt"], help="System prompt")
+    parser.add_argument("--temperature", type=float, default=0.7)
+    parser.add_argument("--max-tokens", type=int, default=4096)
+    parser.add_argument("--thinking", action="store_true", help="Enable thinking mode")
+    args = parser.parse_args()
 
-    # ══════════════════════════════════════════════════════════════
-    # PHASE 1: WARMUP — retry until server responds
-    # ══════════════════════════════════════════════════════════════
-    print(f"\n{BOLD}── Phase 1: Warmup ──{NC}")
-    print(f"{YELLOW}  Waiting for server (retrying until response)...{NC}")
+    config = {
+        "api_url": args.url,
+        "model": args.model,
+        "system_prompt": args.system_prompt,
+        "temperature": args.temperature,
+        "max_tokens": args.max_tokens,
+        "enable_thinking": args.thinking,
+    }
 
-    attempt = 0
-    max_retries = 10
-    while attempt < max_retries:
-        attempt += 1
-        r = send_request("Hello", "warmup")
-        if r["status"] == "OK":
-            print(
-                f"{GREEN}  Warmup complete on attempt {attempt}. "
-                f"TTFT={r['ttft_ms']}ms TPS={r['tps']}{NC}"
-            )
-            break
-        else:
-            print(f"  {YELLOW}Attempt {attempt}/{max_retries} failed, retrying...{NC}")
-            time.sleep(1)
-    else:
-        print(f"  {RED}ERROR: No response after {max_retries} attempts{NC}")
-        return 1
+    console.print(Panel(
+        f"[bold]Bots:[/] {args.num_bots}  |  [bold]Duration:[/] {args.duration}s  |  [bold]URL:[/] {config['api_url']}",
+        title="CLI Concurrency Benchmark",
+        border_style="blue",
+    ))
 
-    print(f"  VRAM after warmup: {BOLD}{get_vram_gb():.2f} GB{NC}")
+    # Create bots
+    bots = []
+    display = BenchDisplay([], args.duration)
 
-    # ══════════════════════════════════════════════════════════════
-    # PHASE 2: SINGLE USER — 3 messages back-to-back
-    # ══════════════════════════════════════════════════════════════
-    print(f"\n{BOLD}── Phase 2: Single User (3 messages back-to-back) ──{NC}")
+    for i in range(args.num_bots):
+        bot = Bot(f"bot_{i}", config)
+        bots.append(bot)
 
-    single_results = send_3_sequential("solo", 0)
-    print_results(single_results)
-    save_results(single_results, "single_user.txt")
+    display.bots = bots
 
-    print(f"\n  VRAM: {BOLD}{get_vram_gb():.2f} GB{NC}")
+    # Start bot worker threads
+    for bot in bots:
+        t = threading.Thread(target=bot_worker, args=(bot, display.on_metric), daemon=True)
+        t.start()
 
-    # ══════════════════════════════════════════════════════════════
-    # PHASE 3: TWO USERS — 3 messages each, simultaneously
-    # ══════════════════════════════════════════════════════════════
-    print(f"\n{BOLD}── Phase 3: Two Users Simultaneous (3 messages each) ──{NC}")
-    print(f"  {YELLOW}Both users sending 3 back-to-back messages at the same time{NC}")
+    # Autorun worker — mirrors web_conc.py _autorun_worker
+    def autorun():
+        t_end = time.perf_counter() + args.duration
 
-    dual_results_a = []
-    dual_results_b = []
+        while time.perf_counter() < t_end:
+            # Each bot gets a different random message
+            for bot in bots:
+                msg = random.choice(SAMPLE_MESSAGES)
+                enqueue_time = time.perf_counter()
+                bot.msg_queue.put((msg, enqueue_time))
 
-    def user_a():
-        dual_results_a.extend(send_3_sequential("UserA", 0))
+            # Wait for all bots to finish before next round
+            while time.perf_counter() < t_end:
+                all_idle = all(b.msg_queue.empty() for b in bots)
+                if all_idle:
+                    time.sleep(0.3)
+                    break
+                time.sleep(0.5)
 
-    def user_b():
-        dual_results_b.extend(send_3_sequential("UserB", 5))
+        # Wait for remaining items to drain
+        for bot in bots:
+            while not bot.msg_queue.empty():
+                time.sleep(0.5)
+        # Let last generations finish
+        time.sleep(2)
+        for bot in bots:
+            while bot.status == "generating":
+                time.sleep(0.5)
 
-    ta = threading.Thread(target=user_a)
-    tb = threading.Thread(target=user_b)
-    ta.start()
-    tb.start()
-    ta.join()
-    tb.join()
+        display.finished = True
 
-    dual_results = sorted(dual_results_a + dual_results_b, key=lambda r: r["label"])
-    print_results(dual_results)
-    save_results(dual_results, "dual_user.txt")
+    autorun_thread = threading.Thread(target=autorun, daemon=True)
+    autorun_thread.start()
 
-    print(f"\n  VRAM: {BOLD}{get_vram_gb():.2f} GB{NC}")
+    # Live display
+    try:
+        with Live(display.render(), console=console, refresh_per_second=4, screen=True) as live:
+            while not display.finished:
+                live.update(display.render())
+                time.sleep(0.25)
+            # Final refresh
+            live.update(display.render())
+            time.sleep(0.5)
+    except KeyboardInterrupt:
+        console.print("\n[yellow]Interrupted — printing results so far...[/]")
+        display.finished = True
 
-    # ══════════════════════════════════════════════════════════════
-    # SUMMARY
-    # ══════════════════════════════════════════════════════════════
-    print(f"\n{BOLD}═══════════════════════════════════════════════════════{NC}")
-    print(f"{BOLD}  VERDICT{NC}")
-    print(f"{BOLD}═══════════════════════════════════════════════════════{NC}")
+    # Stop bots
+    for bot in bots:
+        bot.stop()
 
-    vram_mb = get_vram_mb()
-    vram_gb = get_vram_gb()
-
-    # Analyze
-    s_ok = [r for r in single_results if r["status"] == "OK"]
-    d_ok = [r for r in dual_results if r["status"] == "OK"]
-
-    s_ttft_max = max((r["ttft_ms"] for r in s_ok), default=0)
-    s_tps_min = min((r["tps"] for r in s_ok), default=0)
-    d_ttft_max = max((r["ttft_ms"] for r in d_ok), default=0)
-    d_tps_min = min((r["tps"] for r in d_ok), default=0)
-
-    print()
-    print(
-        f"  {BOLD}{'':20}  {'Single User':14}  {'Two Users':14}  {'Target':10}{NC}"
-    )
-    print("  " + "─" * 62)
-
-    s_ttft_c = GREEN if s_ttft_max <= 300 else RED
-    d_ttft_c = GREEN if d_ttft_max <= 300 else RED
-    print(
-        f"  {'TTFT (worst)':20}  {s_ttft_c}{s_ttft_max}ms{'':<10}{NC}  "
-        f"{d_ttft_c}{d_ttft_max}ms{'':<10}{NC}  <300ms"
-    )
-
-    s_tps_c = GREEN if s_tps_min >= 30 else RED
-    d_tps_c = GREEN if d_tps_min >= 30 else RED
-    print(
-        f"  {'TPS (worst)':20}  {s_tps_c}{s_tps_min} tok/s{'':<6}{NC}  "
-        f"{d_tps_c}{d_tps_min} tok/s{'':<6}{NC}  >30 tok/s"
-    )
-
-    vram_c = GREEN if vram_mb <= 20992 else RED
-    print(
-        f"  {'VRAM':20}  {vram_c}{vram_gb:.2f} GB{'':<7}{NC}  "
-        f"{vram_c}{vram_gb:.2f} GB{'':<7}{NC}  <20.5 GB"
-    )
-
-    print()
-    all_pass = (
-        s_ttft_max <= 300
-        and d_ttft_max <= 300
-        and s_tps_min >= 30
-        and d_tps_min >= 30
-        and vram_mb <= 20992
-    )
-
-    if all_pass:
-        print(f"  {GREEN}{BOLD}ALL TARGETS MET{NC}")
-    else:
-        print(f"  {RED}{BOLD}TARGETS NOT MET{NC}")
-        if d_ttft_max > s_ttft_max:
-            print(
-                f"  {YELLOW}Concurrency hiccup: two-user TTFT {d_ttft_max}ms "
-                f"vs single {s_ttft_max}ms (+{d_ttft_max - s_ttft_max}ms){NC}"
-            )
-        if d_tps_min < s_tps_min:
-            print(
-                f"  {YELLOW}Concurrency slowdown: two-user TPS {d_tps_min} "
-                f"vs single {s_tps_min} (-{s_tps_min - d_tps_min} tok/s){NC}"
-            )
-
-    print(f"\n  Results: {RESULTS_DIR}/")
-    print()
-
-    # Return pass/fail for scripting
-    return 0 if all_pass else 1
+    # Print final report
+    print_final_report(display)
 
 
 if __name__ == "__main__":
-    sys.exit(main())
+    main()

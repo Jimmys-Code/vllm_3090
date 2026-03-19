@@ -1,0 +1,1743 @@
+from flask import Flask, Response, request, jsonify
+import subprocess
+import json
+import time
+import threading
+import queue
+import random
+import collections
+import statistics
+from datetime import datetime, timezone
+
+app = Flask(__name__)
+
+# ── Global State ──────────────────────────────────────────────────────────────
+
+config = {
+    "api_url": "http://localhost:8000/v1/chat/completions",
+    "model": "",
+    "system_prompt": "Keep all responses under 2 sentences. Sentences must be short. Long sentences are banned.",
+    "temperature": 0.7,
+    "max_tokens": 4096,
+    "enable_thinking": False,
+    "num_bots": 10,
+}
+
+bots = {}           # bot_id -> BotState
+global_sse = []     # list of queue.Queue, one per connected SSE client
+global_sse_lock = threading.Lock()
+
+PUNCTUATION = set(".,;:!?")
+
+
+class BotState:
+    def __init__(self, bot_id):
+        self.bot_id = bot_id
+        self.messages = []          # conversation history
+        self.msg_queue = queue.Queue()
+        self.metrics = []
+        self.message_seq = 0
+        self.lock = threading.Lock()
+        self.thread = None
+        self.alive = True
+
+    def stop(self):
+        self.alive = False
+        self.msg_queue.put(None)  # sentinel
+
+
+def broadcast_sse(event):
+    """Push an SSE event dict to all connected clients."""
+    encoded = f"data: {json.dumps(event)}\n\n"
+    with global_sse_lock:
+        dead = []
+        for i, q in enumerate(global_sse):
+            try:
+                q.put_nowait(encoded)
+            except Exception:
+                dead.append(i)
+        for i in reversed(dead):
+            global_sse.pop(i)
+
+
+def bot_worker(bot):
+    """Dedicated thread per bot. Processes queued messages sequentially."""
+    while bot.alive:
+        try:
+            item = bot.msg_queue.get(timeout=1)
+        except queue.Empty:
+            continue
+        if item is None:
+            break
+
+        user_text, enqueue_time = item
+        bot.message_seq += 1
+        seq = bot.message_seq
+        queue_wait = time.perf_counter() - enqueue_time
+
+        bot.messages.append({"role": "user", "content": user_text})
+
+        broadcast_sse({
+            "type": "user_echo", "bot_id": bot.bot_id,
+            "seq": seq, "text": user_text,
+            "queue_depth": bot.msg_queue.qsize(),
+        })
+
+        # Build API payload
+        api_messages = []
+        sys_prompt = config.get("system_prompt", "")
+        if sys_prompt:
+            api_messages.append({"role": "system", "content": sys_prompt})
+        api_messages.extend({"role": m["role"], "content": m["content"]} for m in bot.messages)
+
+        payload = json.dumps({
+            "model": config["model"],
+            "messages": api_messages,
+            "max_tokens": config["max_tokens"],
+            "temperature": config["temperature"],
+            "stream": True,
+            "stream_options": {"include_usage": True},
+            "chat_template_kwargs": {"enable_thinking": config["enable_thinking"]},
+        })
+
+        api_url = config["api_url"]
+        curl_args = ["curl", "-s", "-N", api_url,
+                     "-H", "Content-Type: application/json",
+                     "-d", payload]
+        if api_url.startswith("https"):
+            curl_args.insert(3, "-k")
+
+        # ── Timing starts NOW (message actually dispatched) ──
+        t_start = time.perf_counter()
+        timestamp_iso = datetime.now(timezone.utc).isoformat()
+        t_first_token = None
+        t_first_punct = None
+        usage_data = None
+        content_text = ""
+        thinking_text = ""
+
+        try:
+            proc = subprocess.Popen(curl_args, stdout=subprocess.PIPE,
+                                    stderr=subprocess.PIPE, text=True)
+            buf = ""
+            for chunk in iter(lambda: proc.stdout.read(1), ""):
+                buf += chunk
+                while "\n" in buf:
+                    line, buf = buf.split("\n", 1)
+                    line = line.strip()
+                    if not line or not line.startswith("data: "):
+                        continue
+                    data = line[6:]
+                    if data == "[DONE]":
+                        break
+                    try:
+                        obj = json.loads(data)
+                        if obj.get("usage"):
+                            usage_data = obj["usage"]
+
+                        choices = obj.get("choices", [])
+                        if not choices:
+                            continue
+                        delta = choices[0].get("delta", {})
+
+                        rc = delta.get("reasoning_content") or ""
+                        if rc:
+                            if t_first_token is None:
+                                t_first_token = time.perf_counter()
+                            thinking_text += rc
+                            broadcast_sse({
+                                "type": "thinking", "bot_id": bot.bot_id,
+                                "seq": seq, "text": rc,
+                            })
+
+                        c = delta.get("content") or ""
+                        if c:
+                            if t_first_token is None:
+                                t_first_token = time.perf_counter()
+                            if t_first_punct is None and any(ch in PUNCTUATION for ch in c):
+                                t_first_punct = time.perf_counter()
+                            content_text += c
+                            broadcast_sse({
+                                "type": "content", "bot_id": bot.bot_id,
+                                "seq": seq, "text": c,
+                            })
+                    except (json.JSONDecodeError, KeyError):
+                        continue
+            proc.wait()
+        except Exception as e:
+            content_text = f"Error: {e}"
+            broadcast_sse({
+                "type": "content", "bot_id": bot.bot_id,
+                "seq": seq, "text": content_text,
+            })
+
+        t_end = time.perf_counter()
+
+        # ── Compute metrics ──
+        ttft = (t_first_token - t_start) if t_first_token else None
+        ttfp = (t_first_punct - t_start) if t_first_punct else None
+        total_dur = t_end - t_start
+        gen_dur = (t_end - t_first_token) if t_first_token else None
+
+        prompt_tokens = 0
+        completion_tokens = 0
+        total_tokens = 0
+        tps = 0.0
+
+        if usage_data:
+            prompt_tokens = usage_data.get("prompt_tokens", 0)
+            completion_tokens = usage_data.get("completion_tokens", 0)
+            total_tokens = usage_data.get("total_tokens", prompt_tokens + completion_tokens)
+            if completion_tokens > 0 and gen_dur and gen_dur > 0:
+                tps = completion_tokens / gen_dur
+
+        metric = {
+            "bot_id": bot.bot_id,
+            "message_seq": seq,
+            "timestamp": timestamp_iso,
+            "ttft_s": round(ttft, 4) if ttft is not None else None,
+            "ttfp_s": round(ttfp, 4) if ttfp is not None else None,
+            "total_duration_s": round(total_dur, 4),
+            "generation_duration_s": round(gen_dur, 4) if gen_dur is not None else None,
+            "conv_size_tokens": prompt_tokens,
+            "completion_tokens": completion_tokens,
+            "total_tokens": total_tokens,
+            "tokens_per_second": round(tps, 2),
+            "queue_wait_s": round(queue_wait, 4),
+        }
+
+        with bot.lock:
+            bot.metrics.append(metric)
+
+        bot.messages.append({"role": "assistant", "content": content_text})
+
+        # Build stats line
+        parts = []
+        if ttft is not None:
+            parts.append(f"TTFT: {ttft:.2f}s")
+        if ttfp is not None:
+            parts.append(f"TTFP: {ttfp:.2f}s")
+        if tps > 0:
+            parts.append(f"{tps:.1f} tok/s")
+        parts.append(f"Conv:{prompt_tokens} C:{completion_tokens}")
+
+        broadcast_sse({
+            "type": "metrics", "bot_id": bot.bot_id,
+            "seq": seq, "data": metric,
+            "stats_text": " | ".join(parts),
+        })
+        broadcast_sse({
+            "type": "done", "bot_id": bot.bot_id, "seq": seq,
+            "queue_depth": bot.msg_queue.qsize(),
+        })
+
+
+def init_bots(n):
+    """Stop existing bots and create n new ones."""
+    global bots
+    for b in bots.values():
+        b.stop()
+    bots = {}
+    for i in range(n):
+        bid = f"bot_{i}"
+        b = BotState(bid)
+        b.thread = threading.Thread(target=bot_worker, args=(b,), daemon=True)
+        b.thread.start()
+        bots[bid] = b
+
+
+# Start with default count
+init_bots(config["num_bots"])
+
+
+# ── Routes ────────────────────────────────────────────────────────────────────
+
+@app.route("/api/config", methods=["POST"])
+def update_config():
+    body = request.json
+    old_num = config["num_bots"]
+    for k in ("api_url", "model", "system_prompt", "temperature",
+              "max_tokens", "enable_thinking", "num_bots"):
+        if k in body:
+            config[k] = body[k]
+    if config["num_bots"] != old_num:
+        init_bots(config["num_bots"])
+    return jsonify({"ok": True, "config": config})
+
+
+@app.route("/api/send", methods=["POST"])
+def send_message():
+    body = request.json
+    text = body.get("message", "").strip()
+    targets = body.get("bot_ids", [])
+    if not text:
+        return jsonify({"error": "empty message"}), 400
+
+    if "all" in targets:
+        targets = list(bots.keys())
+
+    enqueue_time = time.perf_counter()
+    depths = {}
+    for bid in targets:
+        if bid in bots:
+            bots[bid].msg_queue.put((text, enqueue_time))
+            depths[bid] = bots[bid].msg_queue.qsize()
+
+    return jsonify({"queued": True, "queue_depths": depths})
+
+
+def _staggered_enqueue(text, targets, spread_s):
+    """Enqueue a message to each target bot with a random delay within spread_s."""
+    delays = {bid: random.uniform(0, spread_s) for bid in targets}
+    # Sort by delay so threads sleep in order
+    for bid, delay in sorted(delays.items(), key=lambda x: x[1]):
+        def _enqueue(b_id=bid, d=delay):
+            time.sleep(d)
+            if b_id in bots:
+                enqueue_time = time.perf_counter()
+                bots[b_id].msg_queue.put((text, enqueue_time))
+                broadcast_sse({
+                    "type": "stagger_sent", "bot_id": b_id,
+                    "delay": round(d, 3),
+                })
+        threading.Thread(target=_enqueue, daemon=True).start()
+
+
+@app.route("/api/send_staggered", methods=["POST"])
+def send_staggered():
+    body = request.json
+    text = body.get("message", "").strip()
+    targets = body.get("bot_ids", [])
+    spread_s = body.get("spread_s", 2.0)
+    if not text:
+        return jsonify({"error": "empty message"}), 400
+    if "all" in targets:
+        targets = list(bots.keys())
+    _staggered_enqueue(text, targets, spread_s)
+    return jsonify({"queued": True, "staggered": True, "spread_s": spread_s})
+
+
+def _temporal_enqueue(text, targets, interval_min, interval_max):
+    """Enqueue a message to each bot independently after a random delay in [interval_min, interval_max]."""
+    for bid in targets:
+        delay = random.uniform(interval_min, interval_max)
+        def _send(b_id=bid, d=delay):
+            time.sleep(d)
+            if b_id in bots:
+                enqueue_time = time.perf_counter()
+                bots[b_id].msg_queue.put((text, enqueue_time))
+                broadcast_sse({
+                    "type": "temporal_sent", "bot_id": b_id,
+                    "delay": round(d, 3),
+                })
+        threading.Thread(target=_send, daemon=True).start()
+
+
+@app.route("/api/send_temporal", methods=["POST"])
+def send_temporal():
+    body = request.json
+    text = body.get("message", "").strip()
+    targets = body.get("bot_ids", [])
+    interval_min = body.get("interval_min", 3.0)
+    interval_max = body.get("interval_max", 7.0)
+    if not text:
+        return jsonify({"error": "empty message"}), 400
+    if "all" in targets:
+        targets = list(bots.keys())
+    _temporal_enqueue(text, targets, interval_min, interval_max)
+    return jsonify({"queued": True, "temporal": True, "interval_min": interval_min, "interval_max": interval_max})
+
+
+# ── Auto-run state ────────────────────────────────────────────────────────────
+
+autorun_active = False
+autorun_lock = threading.Lock()
+
+SAMPLE_MESSAGES = [
+    "What is the capital of France?",
+    "Explain quantum computing in simple terms.",
+    "Write a short poem about the ocean.",
+    "What are the main differences between Python and JavaScript?",
+    "Summarize the plot of Romeo and Juliet.",
+    "How does photosynthesis work?",
+    "What is the meaning of life?",
+    "Explain how a car engine works.",
+    "What are three interesting facts about space?",
+    "Describe the water cycle in detail.",
+    "What is machine learning?",
+    "How do vaccines work?",
+    "Explain the theory of relativity simply.",
+    "What causes earthquakes?",
+    "How does the internet work?",
+    "What are the benefits of meditation?",
+    "Explain blockchain technology.",
+    "What is the greenhouse effect?",
+    "How do airplanes fly?",
+    "What is the history of the printing press?",
+]
+
+
+def _autorun_worker(duration_s, spread_s, use_stagger, use_temporal=False, interval_min=3.0, interval_max=7.0):
+    """Continuously queue messages to all bots until duration expires or stopped."""
+    global autorun_active
+    t_end = time.perf_counter() + duration_s
+    remaining = duration_s
+
+    broadcast_sse({"type": "autorun_status", "active": True, "remaining": remaining})
+
+    while True:
+        with autorun_lock:
+            if not autorun_active:
+                break
+        now = time.perf_counter()
+        remaining = t_end - now
+        if remaining <= 0:
+            break
+
+        # Pick a random message for each bot (different message per bot = more realistic)
+        targets = list(bots.keys())
+        if not targets:
+            break
+
+        if use_temporal:
+            # Temporal: each bot independently sends on its own random timer
+            # Launch per-bot threads and skip the shared wait loop
+            def _bot_temporal_loop(bid, t_end_ts):
+                while True:
+                    with autorun_lock:
+                        if not autorun_active:
+                            return
+                    if time.perf_counter() >= t_end_ts:
+                        return
+                    delay = random.uniform(interval_min, interval_max)
+                    time.sleep(delay)
+                    with autorun_lock:
+                        if not autorun_active:
+                            return
+                    if time.perf_counter() >= t_end_ts:
+                        return
+                    if bid in bots:
+                        msg = random.choice(SAMPLE_MESSAGES)
+                        enqueue_time = time.perf_counter()
+                        bots[bid].msg_queue.put((msg, enqueue_time))
+                        broadcast_sse({
+                            "type": "temporal_sent", "bot_id": bid,
+                            "delay": round(delay, 3),
+                        })
+
+            temporal_threads = []
+            for bid in targets:
+                t = threading.Thread(target=_bot_temporal_loop, args=(bid, t_end), daemon=True)
+                t.start()
+                temporal_threads.append(t)
+            # Wait for all temporal threads to finish
+            for t in temporal_threads:
+                t.join()
+            break  # Exit the outer while loop — temporal handles its own timing
+        elif use_stagger:
+            # Staggered: each bot gets a random message at a random time within spread
+            for bid in targets:
+                msg = random.choice(SAMPLE_MESSAGES)
+                delay = random.uniform(0, min(spread_s, remaining))
+                def _enqueue(b_id=bid, m=msg, d=delay):
+                    time.sleep(d)
+                    with autorun_lock:
+                        if not autorun_active:
+                            return
+                    if b_id in bots:
+                        enqueue_time = time.perf_counter()
+                        bots[b_id].msg_queue.put((m, enqueue_time))
+                threading.Thread(target=_enqueue, daemon=True).start()
+        else:
+            # Immediate: same random message to all bots at once
+            msg = random.choice(SAMPLE_MESSAGES)
+            enqueue_time = time.perf_counter()
+            for bid in targets:
+                if bid in bots:
+                    bots[bid].msg_queue.put((msg, enqueue_time))
+
+        broadcast_sse({"type": "autorun_status", "active": True, "remaining": round(remaining, 1)})
+
+        # Wait for all bots to finish their current message before queueing the next round
+        # Check every 0.5s so we can also respect the timer / stop signal
+        while True:
+            with autorun_lock:
+                if not autorun_active:
+                    break
+            if time.perf_counter() >= t_end:
+                break
+            all_idle = all(b.msg_queue.empty() for b in bots.values())
+            if all_idle:
+                # Small pause to let the last response finish streaming
+                time.sleep(0.3)
+                break
+            time.sleep(0.5)
+            broadcast_sse({
+                "type": "autorun_status", "active": True,
+                "remaining": round(t_end - time.perf_counter(), 1),
+            })
+
+    with autorun_lock:
+        autorun_active = False
+    broadcast_sse({"type": "autorun_status", "active": False, "remaining": 0})
+
+
+@app.route("/api/autorun/start", methods=["POST"])
+def autorun_start():
+    global autorun_active
+    with autorun_lock:
+        if autorun_active:
+            return jsonify({"error": "already running"}), 409
+        autorun_active = True
+    body = request.json
+    duration = body.get("duration_s", 60)
+    spread = body.get("spread_s", 2.0)
+    use_stagger = body.get("stagger", False)
+    use_temporal = body.get("temporal", False)
+    interval_min = body.get("interval_min", 3.0)
+    interval_max = body.get("interval_max", 7.0)
+    threading.Thread(
+        target=_autorun_worker, args=(duration, spread, use_stagger, use_temporal, interval_min, interval_max), daemon=True
+    ).start()
+    return jsonify({"ok": True, "duration_s": duration})
+
+
+@app.route("/api/autorun/stop", methods=["POST"])
+def autorun_stop():
+    global autorun_active
+    with autorun_lock:
+        autorun_active = False
+    return jsonify({"ok": True})
+
+
+@app.route("/api/clear", methods=["POST"])
+def clear_bot():
+    body = request.json
+    targets = body.get("bot_ids", [])
+    if "all" in targets:
+        targets = list(bots.keys())
+    for bid in targets:
+        if bid in bots:
+            b = bots[bid]
+            b.messages.clear()
+            # Don't reset metrics — keep for analysis
+            broadcast_sse({"type": "cleared", "bot_id": bid})
+    return jsonify({"ok": True})
+
+
+@app.route("/api/stream")
+def stream():
+    """Single multiplexed SSE stream for all bots."""
+    q = queue.Queue()
+    with global_sse_lock:
+        global_sse.append(q)
+
+    def gen():
+        try:
+            while True:
+                try:
+                    data = q.get(timeout=25)
+                    yield data
+                except queue.Empty:
+                    yield ": keepalive\n\n"
+        except GeneratorExit:
+            with global_sse_lock:
+                try:
+                    global_sse.remove(q)
+                except ValueError:
+                    pass
+
+    return Response(gen(), mimetype="text/event-stream",
+                    headers={"Cache-Control": "no-cache", "X-Accel-Buffering": "no"})
+
+
+@app.route("/api/export")
+def export_metrics():
+    result = {
+        "config": {k: v for k, v in config.items()},
+        "exported_at": datetime.now(timezone.utc).isoformat(),
+        "bots": {},
+        "summary": {},
+    }
+
+    all_ttft = []
+    all_ttfp = []
+    all_tps = []
+    all_conv_sizes = []
+    total_completion = 0
+
+    for bid, b in bots.items():
+        with b.lock:
+            m = list(b.metrics)
+        result["bots"][bid] = {"total_messages": len(m), "metrics": m}
+        for rec in m:
+            if rec["ttft_s"] is not None:
+                all_ttft.append(rec["ttft_s"])
+            if rec["ttfp_s"] is not None:
+                all_ttfp.append(rec["ttfp_s"])
+            if rec["tokens_per_second"] > 0:
+                all_tps.append(rec["tokens_per_second"])
+            all_conv_sizes.append(rec["conv_size_tokens"])
+            total_completion += rec["completion_tokens"]
+
+    def summarize(vals, name):
+        if not vals:
+            return {}
+        s = {
+            f"{name}_avg": round(statistics.mean(vals), 4),
+            f"{name}_min": round(min(vals), 4),
+            f"{name}_max": round(max(vals), 4),
+        }
+        if len(vals) >= 2:
+            s[f"{name}_p50"] = round(statistics.median(vals), 4)
+        if len(vals) >= 20:
+            q = statistics.quantiles(vals, n=20)
+            s[f"{name}_p95"] = round(q[-1], 4)
+        return s
+
+    summary = {}
+    summary.update(summarize(all_ttft, "ttft"))
+    summary.update(summarize(all_ttfp, "ttfp"))
+    summary.update(summarize(all_tps, "tps"))
+    summary["max_conv_size_tokens"] = max(all_conv_sizes) if all_conv_sizes else 0
+    summary["total_completion_tokens"] = total_completion
+    result["summary"] = summary
+
+    return jsonify(result)
+
+
+@app.route("/api/reset", methods=["POST"])
+def reset_all():
+    """Full reset: clear history + metrics, reinitialize bots."""
+    init_bots(config["num_bots"])
+    return jsonify({"ok": True})
+
+
+@app.route("/")
+def index():
+    return """<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>VLM Concurrency Bench</title>
+<script src="https://cdn.jsdelivr.net/npm/marked/marked.min.js"></script>
+<style>
+*{box-sizing:border-box;margin:0;padding:0}
+body{font-family:-apple-system,BlinkMacSystemFont,'Segoe UI',sans-serif;background:#09090b;color:#d4d4d4;height:100vh;display:flex;flex-direction:column;overflow:hidden}
+
+/* ── Tab Bar ── */
+#tab-bar{display:flex;background:#111;border-bottom:1px solid #222;flex-shrink:0}
+.tab{padding:10px 24px;font-size:13px;font-weight:600;color:#666;cursor:pointer;border-bottom:2px solid transparent;transition:.15s}
+.tab:hover{color:#aaa}
+.tab.active{color:#fff;border-bottom-color:#fff}
+
+/* ── Panels ── */
+.panel{display:none;flex:1;overflow:hidden}
+.panel.active{display:flex}
+
+/* ── Sidebar ── */
+#sidebar{width:280px;background:#0f0f0f;padding:20px;border-right:1px solid #1a1a1a;flex-shrink:0;display:flex;flex-direction:column;gap:14px;overflow-y:auto}
+#sidebar h2{color:#fff;font-size:16px;letter-spacing:-.3px}
+#sidebar label{display:block;font-size:12px;color:#666;margin-bottom:3px;text-transform:uppercase;letter-spacing:.5px}
+#sidebar input[type=text],#sidebar textarea{width:100%;background:#141414;border:1px solid #222;color:#d4d4d4;padding:8px 10px;border-radius:6px;font-size:13px;font-family:inherit}
+#sidebar textarea{resize:vertical;min-height:60px}
+#sidebar input[type=range]{width:100%;accent-color:#fff}
+#sidebar input[type=number]{width:70px;background:#141414;border:1px solid #222;color:#d4d4d4;padding:6px 8px;border-radius:6px;font-size:13px;text-align:center}
+.toggle-row{display:flex;align-items:center;justify-content:space-between}
+.toggle{position:relative;width:40px;height:22px;flex-shrink:0}
+.toggle input{opacity:0;width:0;height:0}
+.toggle .sl{position:absolute;inset:0;background:#333;border-radius:11px;cursor:pointer;transition:.2s}
+.toggle .sl:before{content:'';position:absolute;width:16px;height:16px;left:3px;bottom:3px;background:#888;border-radius:50%;transition:.2s}
+.toggle input:checked+.sl{background:#fff}
+.toggle input:checked+.sl:before{transform:translateX(18px);background:#000}
+.sidebar-btn{width:100%;padding:8px;background:#161616;border:1px solid #222;color:#999;border-radius:6px;cursor:pointer;font-size:13px;transition:.15s}
+.sidebar-btn:hover{background:#1e1e1e;color:#fff}
+.sidebar-btn.danger{border-color:#331111}
+.sidebar-btn.danger:hover{background:#221111;color:#f55}
+.section-lbl{font-size:10px;color:#444;text-transform:uppercase;letter-spacing:1.2px;margin-top:4px}
+
+/* ── Chat Panel ── */
+#chat-panel{flex:1;display:flex;flex-direction:column;min-width:0}
+#bot-grid{flex:1;display:grid;gap:0;overflow:hidden}
+.bot-col{display:flex;flex-direction:column;min-width:0;border-right:1px solid #1a1a1a;overflow:hidden}
+.bot-col:last-child{border-right:none}
+.bot-hdr{padding:8px 14px;background:#0d0d0d;border-bottom:1px solid #1a1a1a;display:flex;justify-content:space-between;align-items:center;flex-shrink:0}
+.bot-hdr h3{font-size:13px;font-weight:700}
+.bot-badge{font-size:10px;padding:2px 8px;border-radius:8px;background:#141414;border:1px solid #222;color:#666}
+.bot-badge span{color:#aaa;font-weight:600}
+.bot-msgs{flex:1;overflow-y:auto;padding:12px;display:flex;flex-direction:column;gap:8px}
+.msg{max-width:92%;padding:8px 12px;border-radius:8px;line-height:1.5;word-wrap:break-word;white-space:pre-wrap;font-size:13px}
+.msg.user{align-self:flex-end;background:#161616;border:1px solid #262626}
+.msg.assistant{align-self:flex-start;background:#111;border:1px solid #1a1a1a}
+.msg .thinking{background:#0a0a0a;border:1px solid #1e1e1e;border-radius:6px;padding:8px;margin-bottom:6px;font-size:12px;color:#555}
+.msg .thinking summary{cursor:pointer;color:#777;font-weight:600;font-size:11px;text-transform:uppercase}
+.msg .stats-line{font-size:10px;color:#444;margin-top:6px}
+.msg .content p{margin:.4em 0}.msg .content p:first-child{margin-top:0}.msg .content p:last-child{margin-bottom:0}
+.msg .content code{background:#141414;padding:1px 4px;border-radius:3px;font-size:12px}
+.msg .content pre{background:#0a0a0a;padding:10px;border-radius:5px;overflow-x:auto;margin:6px 0;border:1px solid #1a1a1a}
+.msg .content pre code{background:none;padding:0}
+.cursor{animation:blink .8s infinite}
+@keyframes blink{0%,100%{opacity:1}50%{opacity:0}}
+#input-bar{padding:10px 14px;background:#0d0d0d;border-top:1px solid #1a1a1a;display:flex;gap:8px;align-items:flex-end;flex-shrink:0}
+#input-bar textarea{flex:1;background:#141414;border:1px solid #222;color:#d4d4d4;padding:9px 12px;border-radius:8px;font-size:13px;font-family:inherit;resize:none;min-height:40px;max-height:120px}
+#input-bar select{background:#141414;border:1px solid #222;color:#d4d4d4;padding:8px;border-radius:8px;font-size:12px}
+.send-btn{padding:9px 16px;border:none;border-radius:8px;cursor:pointer;font-size:12px;font-weight:600;white-space:nowrap}
+.send-btn:disabled{opacity:.3;cursor:not-allowed}
+.send-btn.primary{background:#fff;color:#000}
+.send-btn.primary:hover:not(:disabled){background:#ddd}
+
+/* ── Stats Panel ── */
+#stats-panel{flex-direction:column;padding:20px;overflow-y:auto;gap:20px}
+#stats-summary{display:grid;grid-template-columns:repeat(auto-fill,minmax(160px,1fr));gap:10px}
+.stat-card{background:#111;border:1px solid #1a1a1a;border-radius:8px;padding:14px}
+.stat-card .label{font-size:10px;color:#555;text-transform:uppercase;letter-spacing:.8px}
+.stat-card .value{font-size:22px;font-weight:700;color:#fff;margin-top:4px}
+.stat-card .sub{font-size:11px;color:#444;margin-top:2px}
+#stats-table-wrap{overflow-x:auto}
+#stats-table{width:100%;border-collapse:collapse;font-size:12px}
+#stats-table th{text-align:left;padding:8px 10px;color:#555;border-bottom:1px solid #1a1a1a;font-weight:600;text-transform:uppercase;font-size:10px;letter-spacing:.5px;position:sticky;top:0;background:#09090b}
+#stats-table td{padding:7px 10px;border-bottom:1px solid #111;color:#999;font-variant-numeric:tabular-nums}
+#stats-table tr:hover td{background:#0d0d0d;color:#ccc}
+.dot{display:inline-block;width:8px;height:8px;border-radius:50%;margin-right:6px}
+
+/* ── Timeline Chart ── */
+#chart-area{position:relative;height:200px;background:#0d0d0d;border:1px solid #1a1a1a;border-radius:8px;overflow:hidden}
+#chart-area canvas{width:100%;height:100%}
+#chart-tooltip{position:absolute;pointer-events:none;background:#1a1a1a;border:1px solid #333;border-radius:6px;padding:8px 12px;font-size:11px;color:#ccc;line-height:1.6;display:none;z-index:10;white-space:nowrap}
+
+.export-row{display:flex;gap:8px;justify-content:flex-end}
+
+/* ── TTFT Color Coding ── */
+.msg.assistant.ttft-green{border-left:3px solid #22c55e}
+.msg.assistant.ttft-green .stats-line{color:#22c55e}
+.msg.assistant.ttft-yellow{border-left:3px solid #eab308}
+.msg.assistant.ttft-yellow .stats-line{color:#eab308}
+.msg.assistant.ttft-orange{border-left:3px solid #f97316}
+.msg.assistant.ttft-orange .stats-line{color:#f97316}
+.msg.assistant.ttft-red{border-left:3px solid #ef4444}
+.msg.assistant.ttft-red .stats-line{color:#ef4444}
+
+/* ── Threshold inputs ── */
+.threshold-row{display:flex;gap:6px;align-items:center}
+.threshold-row input{width:58px;background:#141414;border:1px solid #222;color:#d4d4d4;padding:4px 6px;border-radius:4px;font-size:12px;text-align:center}
+.threshold-row .swatch{width:10px;height:10px;border-radius:2px;flex-shrink:0}
+
+/* Stats table coloring */
+#stats-table td.ttft-green{color:#22c55e}
+#stats-table td.ttft-yellow{color:#eab308}
+#stats-table td.ttft-orange{color:#f97316}
+#stats-table td.ttft-red{color:#ef4444}
+</style>
+</head>
+<body>
+
+<div id="tab-bar">
+  <div class="tab active" onclick="switchTab('chat')">Chat</div>
+  <div class="tab" onclick="switchTab('stats')">Stats</div>
+  <div class="tab" onclick="switchTab('chart')">Chart</div>
+</div>
+
+<!-- ── Chat Tab ── -->
+<div class="panel active" id="chat-tab" style="flex-direction:row">
+  <div id="sidebar">
+    <h2>Concurrency Bench</h2>
+
+    <div class="section-lbl">Endpoint</div>
+    <div>
+      <label>API URL</label>
+      <input type="text" id="cfgUrl" value="http://localhost:8000/v1/chat/completions">
+    </div>
+    <div>
+      <label>Model</label>
+      <input type="text" id="cfgModel" value="cyankiwi/Qwen3.5-27B-AWQ-4bit">
+    </div>
+
+    <div class="section-lbl">System Prompt</div>
+    <textarea id="cfgSysPrompt" rows="3">Keep all responses under 2 sentences. Sentences must be short. Long sentences are banned.</textarea>
+
+    <div class="section-lbl">Parameters</div>
+    <div>
+      <label>Temperature: <span id="tempVal">0.70</span></label>
+      <input type="range" id="cfgTemp" min="0" max="2" step="0.05" value="0.7"
+             oninput="document.getElementById('tempVal').textContent=parseFloat(this.value).toFixed(2)">
+    </div>
+    <div>
+      <label>Max Tokens: <span id="maxTokVal">4096</span></label>
+      <input type="range" id="cfgMaxTok" min="256" max="16384" step="256" value="4096"
+             oninput="document.getElementById('maxTokVal').textContent=this.value">
+    </div>
+    <div class="toggle-row">
+      <label>Enable Thinking</label>
+      <label class="toggle"><input type="checkbox" id="cfgThinking"><span class="sl"></span></label>
+    </div>
+
+    <div class="section-lbl">Bots</div>
+    <div>
+      <label>Number of Bots</label>
+      <input type="number" id="cfgBots" min="1" max="64" value="20">
+    </div>
+
+    <div class="section-lbl">Stagger</div>
+    <div>
+      <label>Spread (seconds): <span id="spreadVal">5.0</span></label>
+      <input type="range" id="cfgSpread" min="0" max="10" step="0.1" value="5"
+             oninput="document.getElementById('spreadVal').textContent=parseFloat(this.value).toFixed(1)">
+    </div>
+    <div class="toggle-row">
+      <label>Stagger Mode</label>
+      <label class="toggle"><input type="checkbox" id="cfgStagger"><span class="sl"></span></label>
+    </div>
+
+    <div class="section-lbl">Temporal</div>
+    <div class="toggle-row">
+      <label>Temporal Mode</label>
+      <label class="toggle"><input type="checkbox" id="cfgTemporal" checked><span class="sl"></span></label>
+    </div>
+    <div>
+      <label>Min Interval (s): <span id="temporalMinVal">3.0</span></label>
+      <input type="range" id="cfgTemporalMin" min="0.5" max="30" step="0.5" value="3"
+             oninput="document.getElementById('temporalMinVal').textContent=parseFloat(this.value).toFixed(1);if(parseFloat(this.value)>parseFloat(document.getElementById('cfgTemporalMax').value)){document.getElementById('cfgTemporalMax').value=this.value;document.getElementById('temporalMaxVal').textContent=parseFloat(this.value).toFixed(1)}">
+    </div>
+    <div>
+      <label>Max Interval (s): <span id="temporalMaxVal">7.0</span></label>
+      <input type="range" id="cfgTemporalMax" min="0.5" max="30" step="0.5" value="7"
+             oninput="document.getElementById('temporalMaxVal').textContent=parseFloat(this.value).toFixed(1);if(parseFloat(this.value)<parseFloat(document.getElementById('cfgTemporalMin').value)){document.getElementById('cfgTemporalMin').value=this.value;document.getElementById('temporalMinVal').textContent=parseFloat(this.value).toFixed(1)}">
+    </div>
+
+    <div class="section-lbl">TTFT Thresholds (ms)</div>
+    <div class="threshold-row">
+      <div class="swatch" style="background:#22c55e"></div>
+      <label style="margin:0;flex:1">Green &lt;</label>
+      <input type="number" id="thGreen" value="300" min="0" step="50">
+    </div>
+    <div class="threshold-row">
+      <div class="swatch" style="background:#eab308"></div>
+      <label style="margin:0;flex:1">Yellow &lt;</label>
+      <input type="number" id="thYellow" value="600" min="0" step="50">
+    </div>
+    <div class="threshold-row">
+      <div class="swatch" style="background:#f97316"></div>
+      <label style="margin:0;flex:1">Orange &lt;</label>
+      <input type="number" id="thOrange" value="1000" min="0" step="50">
+    </div>
+    <div class="threshold-row">
+      <div class="swatch" style="background:#ef4444"></div>
+      <label style="margin:0;flex:1">Red &ge;</label>
+      <span style="font-size:12px;color:#666">above orange</span>
+    </div>
+
+    <div class="section-lbl">Auto-Run</div>
+    <div>
+      <label>Duration (seconds): <span id="autorunDurVal">60</span></label>
+      <input type="range" id="cfgAutorunDur" min="10" max="600" step="10" value="60"
+             oninput="document.getElementById('autorunDurVal').textContent=this.value">
+    </div>
+    <div style="display:flex;gap:6px">
+      <button class="sidebar-btn" id="autorunStartBtn" onclick="startAutorun()" style="flex:1;background:#0f2a0f;border-color:#1a3a1a;color:#22c55e">Start</button>
+      <button class="sidebar-btn" id="autorunStopBtn" onclick="stopAutorun()" style="flex:1" disabled>Stop</button>
+    </div>
+    <div id="autorunStatus" style="font-size:11px;color:#555;text-align:center"></div>
+
+    <button class="sidebar-btn" onclick="applyConfig()">Apply Config</button>
+    <button class="sidebar-btn danger" onclick="resetAll()">Reset All</button>
+  </div>
+
+  <div id="chat-panel">
+    <div id="bot-grid"></div>
+    <div id="input-bar">
+      <textarea id="userInput" placeholder="Send a message..." rows="1"
+                onkeydown="if(event.key==='Enter'&&!event.shiftKey){event.preventDefault();sendMsg()}"></textarea>
+      <select id="targetSelect"></select>
+      <button class="send-btn primary" id="sendBtn" onclick="sendMsg()">Send</button>
+    </div>
+  </div>
+</div>
+
+<!-- ── Stats Tab ── -->
+<div class="panel" id="stats-tab">
+  <div id="stats-panel">
+    <div class="export-row">
+      <button class="sidebar-btn" onclick="exportJSON()" style="width:auto;padding:8px 20px">Export JSON</button>
+    </div>
+    <div id="stats-summary"></div>
+    <div class="section-lbl" style="margin-top:8px">TTFT Timeline</div>
+    <div id="chart-area"><canvas id="timeline-canvas"></canvas></div>
+    <div class="section-lbl" style="margin-top:8px">Message Log</div>
+    <div id="stats-table-wrap">
+      <table id="stats-table">
+        <thead><tr>
+          <th>Bot</th><th>Seq</th><th>TTFT</th><th>TTFP</th><th>Tok/s</th>
+          <th>Conv Size</th><th>Completion</th>
+          <th>Duration</th><th>Time</th>
+        </tr></thead>
+        <tbody id="stats-tbody"></tbody>
+      </table>
+    </div>
+  </div>
+</div>
+
+<!-- ── Chart Tab ── -->
+<div class="panel" id="chart-tab" style="flex-direction:column">
+  <div style="padding:10px 16px;display:flex;gap:12px;align-items:center;background:#0d0d0d;border-bottom:1px solid #1a1a1a;flex-shrink:0">
+    <span style="font-size:12px;color:#666">Scroll to zoom, drag to pan</span>
+    <button class="sidebar-btn" onclick="chartResetZoom()" style="width:auto;padding:5px 14px">Reset Zoom</button>
+    <select id="chartMetric" style="background:#141414;border:1px solid #222;color:#d4d4d4;padding:5px 8px;border-radius:6px;font-size:12px" onchange="drawFullChart()">
+      <option value="ttft_s">TTFT</option>
+      <option value="ttfp_s">TTFP</option>
+      <option value="tokens_per_second">Tok/s</option>
+      <option value="total_duration_s">Duration</option>
+      <option value="conv_size_tokens">Conv Size</option>
+    </select>
+  </div>
+  <div id="full-chart-area" style="flex:1;position:relative;overflow:hidden">
+    <canvas id="full-chart-canvas" style="width:100%;height:100%"></canvas>
+    <div id="chart-tooltip"></div>
+  </div>
+</div>
+
+<script>
+// ── State ──
+const BOT_COLORS = ['#3b82f6','#8b5cf6','#ef4444','#22c55e','#f59e0b','#06b6d4','#ec4899','#84cc16',
+                     '#f97316','#6366f1','#14b8a6','#e11d48','#a855f7','#0ea5e9','#eab308','#10b981'];
+let numBots = 20;
+let botState = {};   // bot_id -> {msgs: DOM[], seqData: {}}
+let allMetrics = [];
+let evtSource = null;
+
+function getTTFTThresholds() {
+  return {
+    green: parseInt(document.getElementById('thGreen').value) || 300,
+    yellow: parseInt(document.getElementById('thYellow').value) || 600,
+    orange: parseInt(document.getElementById('thOrange').value) || 1000,
+  };
+}
+
+function ttftColorClass(ttft_s) {
+  if (ttft_s === null || ttft_s === undefined) return '';
+  const ms = ttft_s * 1000;
+  const th = getTTFTThresholds();
+  if (ms < th.green) return 'ttft-green';
+  if (ms < th.yellow) return 'ttft-yellow';
+  if (ms < th.orange) return 'ttft-orange';
+  return 'ttft-red';
+}
+
+const TTFT_COLOR_MAP = {'ttft-green':'#22c55e','ttft-yellow':'#eab308','ttft-orange':'#f97316','ttft-red':'#ef4444'};
+function ttftDotColor(ttft_s) {
+  const cls = ttftColorClass(ttft_s);
+  return TTFT_COLOR_MAP[cls] || '#666';
+}
+
+function switchTab(tab) {
+  document.querySelectorAll('.tab').forEach(t => t.classList.remove('active'));
+  document.querySelectorAll('.panel').forEach(p => p.classList.remove('active'));
+  const tabs = document.querySelectorAll('.tab');
+  if (tab === 'chat') {
+    tabs[0].classList.add('active');
+    document.getElementById('chat-tab').classList.add('active');
+  } else if (tab === 'stats') {
+    tabs[1].classList.add('active');
+    document.getElementById('stats-tab').classList.add('active');
+    refreshStats();
+  } else if (tab === 'chart') {
+    tabs[2].classList.add('active');
+    document.getElementById('chart-tab').classList.add('active');
+    drawFullChart();
+  }
+}
+
+function escHtml(s) { const d=document.createElement('div');d.textContent=s;return d.innerHTML; }
+function renderMd(t) { try{return marked.parse(t)}catch(e){return escHtml(t)} }
+
+// ── Build Bot Grid ──
+function buildGrid(n) {
+  numBots = n;
+  botState = {};
+  const grid = document.getElementById('bot-grid');
+  grid.innerHTML = '';
+  const cols = n <= 2 ? n : n <= 4 ? 2 : n <= 6 ? 3 : 4;
+  grid.style.gridTemplateColumns = `repeat(${cols}, 1fr)`;
+  grid.style.gridAutoRows = '1fr';
+
+  const sel = document.getElementById('targetSelect');
+  sel.innerHTML = '<option value="all">All Bots</option>';
+
+  for (let i = 0; i < n; i++) {
+    const bid = `bot_${i}`;
+    const color = BOT_COLORS[i % BOT_COLORS.length];
+
+    const col = document.createElement('div');
+    col.className = 'bot-col';
+    col.innerHTML = `
+      <div class="bot-hdr">
+        <h3 style="color:${color}"><span class="dot" style="background:${color}"></span>Bot ${i}</h3>
+        <div class="bot-badge">Q:<span id="q_${bid}">0</span> | Conv:<span id="conv_${bid}">0</span></div>
+      </div>
+      <div class="bot-msgs" id="msgs_${bid}"></div>`;
+    grid.appendChild(col);
+
+    sel.innerHTML += `<option value="${bid}">Bot ${i}</option>`;
+    botState[bid] = { color, seqData: {} };
+  }
+}
+
+// ── SSE ──
+function connectSSE() {
+  if (evtSource) evtSource.close();
+  evtSource = new EventSource('/api/stream');
+  evtSource.onmessage = (e) => {
+    const evt = JSON.parse(e.data);
+    handleSSE(evt);
+  };
+}
+
+function handleSSE(evt) {
+  // Global events (no bot_id)
+  if (evt.type === 'autorun_status') {
+    const statusEl = document.getElementById('autorunStatus');
+    const startBtn = document.getElementById('autorunStartBtn');
+    const stopBtn = document.getElementById('autorunStopBtn');
+    if (evt.active) {
+      statusEl.textContent = `Running... ${Math.ceil(evt.remaining)}s remaining`;
+      statusEl.style.color = '#22c55e';
+      startBtn.disabled = true;
+      stopBtn.disabled = false;
+    } else {
+      statusEl.textContent = 'Finished';
+      statusEl.style.color = '#555';
+      startBtn.disabled = false;
+      stopBtn.disabled = true;
+      setTimeout(() => { statusEl.textContent = ''; }, 3000);
+    }
+    return;
+  }
+
+  const bid = evt.bot_id;
+  if (!bid || !botState[bid]) return;
+  const bs = botState[bid];
+  const container = document.getElementById('msgs_' + bid);
+  if (!container) return;
+
+  if (evt.type === 'user_echo') {
+    // User message bubble
+    const d = document.createElement('div');
+    d.className = 'msg user';
+    d.innerHTML = '<div class="content">' + renderMd(evt.text) + '</div>';
+    container.appendChild(d);
+    // Prep assistant bubble
+    const ad = document.createElement('div');
+    ad.className = 'msg assistant';
+    ad.id = `resp_${bid}_${evt.seq}`;
+    const thk = document.createElement('details');
+    thk.className = 'thinking';
+    thk.style.display = 'none';
+    thk.innerHTML = '<summary>Thinking</summary>';
+    const thkC = document.createElement('div');
+    thk.appendChild(thkC);
+    ad.appendChild(thk);
+    const cd = document.createElement('div');
+    cd.className = 'content';
+    cd.innerHTML = '<span class="cursor">\u258c</span>';
+    ad.appendChild(cd);
+    const st = document.createElement('div');
+    st.className = 'stats-line';
+    ad.appendChild(st);
+    container.appendChild(ad);
+    bs.seqData[evt.seq] = { thinkingEl: thk, thinkingContent: thkC, contentEl: cd, statsEl: st, thinkText: '', contentText: '' };
+    container.scrollTop = container.scrollHeight;
+    updateQueueBadge(bid, evt.queue_depth);
+  }
+
+  else if (evt.type === 'thinking') {
+    const sd = bs.seqData[evt.seq];
+    if (!sd) return;
+    sd.thinkText += evt.text;
+    sd.thinkingEl.style.display = '';
+    sd.thinkingEl.open = true;
+    sd.thinkingContent.innerHTML = renderMd(sd.thinkText) + '<span class="cursor">\u258c</span>';
+    container.scrollTop = container.scrollHeight;
+  }
+
+  else if (evt.type === 'content') {
+    const sd = bs.seqData[evt.seq];
+    if (!sd) return;
+    if (sd.thinkingEl.open) {
+      sd.thinkingEl.open = false;
+      sd.thinkingContent.innerHTML = renderMd(sd.thinkText);
+    }
+    sd.contentText += evt.text;
+    sd.contentEl.innerHTML = renderMd(sd.contentText) + '<span class="cursor">\u258c</span>';
+    container.scrollTop = container.scrollHeight;
+  }
+
+  else if (evt.type === 'metrics') {
+    const sd = bs.seqData[evt.seq];
+    if (sd) {
+      sd.contentEl.innerHTML = renderMd(sd.contentText || '*(empty)*');
+      if (!sd.thinkText) sd.thinkingEl.style.display = 'none';
+      else sd.thinkingContent.innerHTML = renderMd(sd.thinkText);
+      sd.statsEl.textContent = evt.stats_text;
+      // Color-code the completed message by TTFT
+      const msgEl = document.getElementById(`resp_${bid}_${evt.seq}`);
+      if (msgEl) {
+        const cls = ttftColorClass(evt.data.ttft_s);
+        if (cls) msgEl.classList.add(cls);
+      }
+    }
+    allMetrics.push(evt.data);
+    // Live-refresh stats/chart if visible
+    scheduleLiveRefresh();
+    // Update conversation size badge
+    const convEl = document.getElementById('conv_' + bid);
+    if (convEl) convEl.textContent = (evt.data.conv_size_tokens || 0).toLocaleString();
+  }
+
+  else if (evt.type === 'done') {
+    updateQueueBadge(bid, evt.queue_depth);
+  }
+
+  else if (evt.type === 'cleared') {
+    container.innerHTML = '';
+    bs.seqData = {};
+  }
+}
+
+function updateQueueBadge(bid, depth) {
+  const el = document.getElementById('q_' + bid);
+  if (el) el.textContent = depth || 0;
+}
+
+// ── Actions ──
+async function applyConfig() {
+  const body = {
+    api_url: document.getElementById('cfgUrl').value,
+    model: document.getElementById('cfgModel').value,
+    system_prompt: document.getElementById('cfgSysPrompt').value,
+    temperature: parseFloat(document.getElementById('cfgTemp').value),
+    max_tokens: parseInt(document.getElementById('cfgMaxTok').value),
+    enable_thinking: document.getElementById('cfgThinking').checked,
+    num_bots: parseInt(document.getElementById('cfgBots').value),
+  };
+  const r = await fetch('/api/config', {method:'POST', headers:{'Content-Type':'application/json'}, body:JSON.stringify(body)});
+  const d = await r.json();
+  if (d.ok) {
+    allMetrics = [];
+    buildGrid(d.config.num_bots);
+    connectSSE();
+  }
+}
+
+async function resetAll() {
+  await fetch('/api/reset', {method:'POST'});
+  allMetrics = [];
+  buildGrid(numBots);
+  connectSSE();
+}
+
+async function sendMsg() {
+  const input = document.getElementById('userInput');
+  const text = input.value.trim();
+  if (!text) return;
+  input.value = '';
+  const target = document.getElementById('targetSelect').value;
+  const bot_ids = target === 'all' ? ['all'] : [target];
+  const stagger = document.getElementById('cfgStagger').checked;
+  const temporal = document.getElementById('cfgTemporal').checked;
+  const spread = parseFloat(document.getElementById('cfgSpread').value) || 2.0;
+  const temporalMin = parseFloat(document.getElementById('cfgTemporalMin').value) || 3.0;
+  const temporalMax = parseFloat(document.getElementById('cfgTemporalMax').value) || 7.0;
+
+  if (temporal && target === 'all') {
+    await fetch('/api/send_temporal', {
+      method: 'POST',
+      headers: {'Content-Type': 'application/json'},
+      body: JSON.stringify({message: text, bot_ids, interval_min: temporalMin, interval_max: temporalMax}),
+    });
+  } else if (stagger && target === 'all') {
+    await fetch('/api/send_staggered', {
+      method: 'POST',
+      headers: {'Content-Type': 'application/json'},
+      body: JSON.stringify({message: text, bot_ids, spread_s: spread}),
+    });
+  } else {
+    await fetch('/api/send', {
+      method: 'POST',
+      headers: {'Content-Type': 'application/json'},
+      body: JSON.stringify({message: text, bot_ids}),
+    });
+  }
+}
+
+// ── Auto-Run ──
+async function startAutorun() {
+  const duration = parseInt(document.getElementById('cfgAutorunDur').value) || 60;
+  const stagger = document.getElementById('cfgStagger').checked;
+  const temporal = document.getElementById('cfgTemporal').checked;
+  const spread = parseFloat(document.getElementById('cfgSpread').value) || 2.0;
+  const temporalMin = parseFloat(document.getElementById('cfgTemporalMin').value) || 3.0;
+  const temporalMax = parseFloat(document.getElementById('cfgTemporalMax').value) || 7.0;
+  await fetch('/api/autorun/start', {
+    method: 'POST',
+    headers: {'Content-Type': 'application/json'},
+    body: JSON.stringify({duration_s: duration, spread_s: spread, stagger, temporal, interval_min: temporalMin, interval_max: temporalMax}),
+  });
+}
+
+async function stopAutorun() {
+  await fetch('/api/autorun/stop', {method: 'POST'});
+}
+
+// ── Live Refresh (debounced) ──
+let _liveRefreshTimer = null;
+function scheduleLiveRefresh() {
+  if (_liveRefreshTimer) return;
+  _liveRefreshTimer = setTimeout(() => {
+    _liveRefreshTimer = null;
+    if (document.getElementById('stats-tab').classList.contains('active')) refreshStats();
+    if (document.getElementById('chart-tab').classList.contains('active')) drawFullChart();
+  }, 500);
+}
+
+// ── Stats Tab ──
+function refreshStats() {
+  // Summary cards
+  const summary = document.getElementById('stats-summary');
+  const ttfts = allMetrics.filter(m=>m.ttft_s!==null).map(m=>m.ttft_s);
+  const ttfps = allMetrics.filter(m=>m.ttfp_s!==null).map(m=>m.ttfp_s);
+  const tpss = allMetrics.filter(m=>m.tokens_per_second>0).map(m=>m.tokens_per_second);
+
+  const avg = a => a.length ? (a.reduce((s,v)=>s+v,0)/a.length) : 0;
+  const p50 = a => { if(!a.length)return 0; const s=[...a].sort((x,y)=>x-y); return s[Math.floor(s.length/2)]; };
+  const mn = a => a.length ? Math.min(...a) : 0;
+  const mx = a => a.length ? Math.max(...a) : 0;
+
+  const avgTTFTColor = TTFT_COLOR_MAP[ttftColorClass(avg(ttfts))] || '#fff';
+  const p50TTFTColor = TTFT_COLOR_MAP[ttftColorClass(p50(ttfts))] || '#fff';
+  const minTTFTColor = TTFT_COLOR_MAP[ttftColorClass(mn(ttfts))] || '#fff';
+  const maxTTFTColor = TTFT_COLOR_MAP[ttftColorClass(mx(ttfts))] || '#fff';
+
+  summary.innerHTML = `
+    <div class="stat-card"><div class="label">Messages</div><div class="value">${allMetrics.length}</div></div>
+    <div class="stat-card"><div class="label">Avg TTFT</div><div class="value" style="color:${avgTTFTColor}">${avg(ttfts).toFixed(3)}s</div><div class="sub">p50: <span style="color:${p50TTFTColor}">${p50(ttfts).toFixed(3)}s</span> | min: <span style="color:${minTTFTColor}">${mn(ttfts).toFixed(3)}s</span> | max: <span style="color:${maxTTFTColor}">${mx(ttfts).toFixed(3)}s</span></div></div>
+    <div class="stat-card"><div class="label">Avg TTFP</div><div class="value">${avg(ttfps).toFixed(3)}s</div><div class="sub">p50: ${p50(ttfps).toFixed(3)}s</div></div>
+    <div class="stat-card"><div class="label">Avg Tok/s</div><div class="value">${avg(tpss).toFixed(1)}</div><div class="sub">min: ${mn(tpss).toFixed(1)} | max: ${mx(tpss).toFixed(1)}</div></div>
+    <div class="stat-card"><div class="label">Max Conv Size</div><div class="value">${allMetrics.length ? Math.max(...allMetrics.map(m=>m.conv_size_tokens)).toLocaleString() : '0'}</div></div>
+    <div class="stat-card"><div class="label">Total Compl. Tok</div><div class="value">${allMetrics.reduce((s,m)=>s+m.completion_tokens,0).toLocaleString()}</div></div>
+  `;
+
+  // Table
+  const tbody = document.getElementById('stats-tbody');
+  tbody.innerHTML = '';
+  const sorted = [...allMetrics].sort((a,b) => a.timestamp.localeCompare(b.timestamp));
+  for (const m of sorted) {
+    const color = botState[m.bot_id]?.color || '#888';
+    const ttftCls = ttftColorClass(m.ttft_s);
+    const tr = document.createElement('tr');
+    tr.innerHTML = `
+      <td><span class="dot" style="background:${color}"></span>${m.bot_id}</td>
+      <td>${m.message_seq}</td>
+      <td class="${ttftCls}">${m.ttft_s !== null ? m.ttft_s.toFixed(3)+'s' : '—'}</td>
+      <td class="${ttftCls}">${m.ttfp_s !== null ? m.ttfp_s.toFixed(3)+'s' : '—'}</td>
+      <td>${m.tokens_per_second > 0 ? m.tokens_per_second.toFixed(1) : '—'}</td>
+      <td>${m.conv_size_tokens}</td>
+      <td>${m.completion_tokens}</td>
+      <td>${m.total_duration_s.toFixed(2)}s</td>
+      <td>${m.timestamp.slice(11,19)}</td>`;
+    tbody.appendChild(tr);
+  }
+
+  // Timeline chart
+  drawTimeline(sorted);
+}
+
+function drawTimeline(data) {
+  const canvas = document.getElementById('timeline-canvas');
+  const rect = canvas.parentElement.getBoundingClientRect();
+  canvas.width = rect.width * 2;
+  canvas.height = rect.height * 2;
+  const ctx = canvas.getContext('2d');
+  ctx.scale(2, 2);
+  const W = rect.width, H = rect.height;
+  ctx.clearRect(0, 0, W, H);
+
+  const ttftData = data.filter(d => d.ttft_s !== null);
+  if (ttftData.length < 2) {
+    ctx.fillStyle = '#333';
+    ctx.font = '13px sans-serif';
+    ctx.textAlign = 'center';
+    ctx.fillText('Need 2+ data points for chart', W/2, H/2);
+    return;
+  }
+
+  const maxTTFT = Math.min(1.5, Math.max(...ttftData.map(d => d.ttft_s)) * 1.15);
+  const pad = {t:20, r:20, b:30, l:50};
+  const cw = W - pad.l - pad.r;
+  const ch = H - pad.t - pad.b;
+
+  // Axes
+  ctx.strokeStyle = '#222';
+  ctx.lineWidth = 1;
+  ctx.beginPath();
+  ctx.moveTo(pad.l, pad.t);
+  ctx.lineTo(pad.l, pad.t + ch);
+  ctx.lineTo(pad.l + cw, pad.t + ch);
+  ctx.stroke();
+
+  // Y labels
+  ctx.fillStyle = '#666';
+  ctx.font = '10px sans-serif';
+  ctx.textAlign = 'right';
+  for (let i = 0; i <= 4; i++) {
+    const v = (maxTTFT * i / 4);
+    const y = pad.t + ch - (ch * i / 4);
+    ctx.fillText(v.toFixed(2) + 's', pad.l - 6, y + 3);
+    if (i > 0) {
+      ctx.strokeStyle = '#1e1e1e';
+      ctx.beginPath();
+      ctx.moveTo(pad.l, y);
+      ctx.lineTo(pad.l + cw, y);
+      ctx.stroke();
+    }
+  }
+
+  // X label
+  ctx.fillStyle = '#444';
+  ctx.textAlign = 'center';
+  ctx.fillText('Message sequence', pad.l + cw/2, H - 4);
+
+  // Threshold lines
+  const th = getTTFTThresholds();
+  const thLines = [
+    {ms: th.green, color: '#22c55e', label: 'Green'},
+    {ms: th.yellow, color: '#eab308', label: 'Yellow'},
+    {ms: th.orange, color: '#f97316', label: 'Orange'},
+  ];
+  for (const tl of thLines) {
+    const val = tl.ms / 1000;
+    if (val <= maxTTFT) {
+      const y = pad.t + ch - (val / maxTTFT) * ch;
+      ctx.strokeStyle = tl.color;
+      ctx.globalAlpha = 0.25;
+      ctx.setLineDash([4,4]);
+      ctx.beginPath();
+      ctx.moveTo(pad.l, y);
+      ctx.lineTo(pad.l + cw, y);
+      ctx.stroke();
+      ctx.setLineDash([]);
+      ctx.globalAlpha = 1;
+    }
+  }
+
+  // Group by bot
+  const byBot = {};
+  for (const d of ttftData) {
+    if (!byBot[d.bot_id]) byBot[d.bot_id] = [];
+    byBot[d.bot_id].push(d);
+  }
+
+  // Global x index
+  let xi = 0;
+  const totalPts = ttftData.length;
+
+  // Draw per-bot lines + dots
+  for (const [bid, pts] of Object.entries(byBot)) {
+    const color = botState[bid]?.color || '#888';
+    ctx.strokeStyle = color;
+    ctx.fillStyle = color;
+    ctx.lineWidth = 2;
+    ctx.globalAlpha = 0.85;
+    ctx.lineJoin = 'round';
+    ctx.lineCap = 'round';
+
+    const mapped = pts.map((p, i) => {
+      const gIdx = ttftData.indexOf(p);
+      return {
+        x: pad.l + (gIdx / (totalPts - 1)) * cw,
+        y: pad.t + ch - (p.ttft_s / maxTTFT) * ch,
+        ttft: p.ttft_s,
+      };
+    });
+
+    // Line
+    ctx.beginPath();
+    mapped.forEach((p, i) => i === 0 ? ctx.moveTo(p.x, p.y) : ctx.lineTo(p.x, p.y));
+    ctx.stroke();
+
+    // Dots — color by TTFT threshold
+    for (const p of mapped) {
+      const dc = ttftDotColor(p.ttft);
+      ctx.fillStyle = dc;
+      ctx.globalAlpha = 0.2;
+      ctx.beginPath();
+      ctx.arc(p.x, p.y, 7, 0, Math.PI * 2);
+      ctx.fill();
+      ctx.globalAlpha = 1;
+      ctx.fillStyle = dc;
+      ctx.beginPath();
+      ctx.arc(p.x, p.y, 4, 0, Math.PI * 2);
+      ctx.fill();
+    }
+    ctx.globalAlpha = 1;
+  }
+
+  // Legend
+  ctx.font = '10px sans-serif';
+  let lx = pad.l + 8;
+  for (const bid of Object.keys(byBot)) {
+    const color = botState[bid]?.color || '#888';
+    ctx.fillStyle = color;
+    ctx.fillRect(lx, pad.t + 4, 10, 10);
+    ctx.fillStyle = '#666';
+    ctx.textAlign = 'left';
+    ctx.fillText(bid, lx + 14, pad.t + 13);
+    lx += ctx.measureText(bid).width + 30;
+  }
+}
+
+// ── Full Chart (zoomable/pannable) ──
+let chartZoom = {xMin: 0, xMax: 1, yMin: 0, yMax: 1};  // normalized 0-1
+let chartDragging = false;
+let chartDragStart = {x:0, y:0};
+let chartDragZoomStart = null;
+
+function chartResetZoom() {
+  chartZoom = {xMin: 0, xMax: 1, yMin: 0, yMax: 1};
+  drawFullChart();
+}
+
+function drawFullChart() {
+  const canvas = document.getElementById('full-chart-canvas');
+  const area = document.getElementById('full-chart-area');
+  if (!area) return;
+  const rect = area.getBoundingClientRect();
+  const dpr = window.devicePixelRatio || 1;
+  canvas.width = rect.width * dpr;
+  canvas.height = rect.height * dpr;
+  const ctx = canvas.getContext('2d');
+  ctx.scale(dpr, dpr);
+  const W = rect.width, H = rect.height;
+  ctx.clearRect(0, 0, W, H);
+
+  const metric = document.getElementById('chartMetric').value;
+  const sorted = [...allMetrics].sort((a,b) => a.timestamp.localeCompare(b.timestamp));
+  const validData = sorted.filter(d => d[metric] !== null && d[metric] !== undefined);
+
+  if (validData.length < 1) {
+    ctx.fillStyle = '#333';
+    ctx.font = '14px sans-serif';
+    ctx.textAlign = 'center';
+    ctx.fillText('No data yet', W/2, H/2);
+    return;
+  }
+
+  const allVals = validData.map(d => d[metric]);
+  const dataXMin = 0;
+  const dataXMax = validData.length - 1 || 1;
+  const dataYMin = 0;
+  let dataYMax = Math.max(...allVals) * 1.1 || 1;
+  if (metric === 'ttft_s' || metric === 'ttfp_s') dataYMax = Math.min(1.5, dataYMax);
+
+  // Apply zoom
+  const viewXMin = dataXMin + chartZoom.xMin * (dataXMax - dataXMin);
+  const viewXMax = dataXMin + chartZoom.xMax * (dataXMax - dataXMin);
+  const viewYMin = dataYMin + chartZoom.yMin * (dataYMax - dataYMin);
+  const viewYMax = dataYMin + chartZoom.yMax * (dataYMax - dataYMin);
+
+  const pad = {t:30, r:30, b:40, l:60};
+  const cw = W - pad.l - pad.r;
+  const ch = H - pad.t - pad.b;
+
+  function toX(i) { return pad.l + ((i - viewXMin) / (viewXMax - viewXMin)) * cw; }
+  function toY(v) { return pad.t + ch - ((v - viewYMin) / (viewYMax - viewYMin)) * ch; }
+
+  // Background
+  ctx.fillStyle = '#0a0a0a';
+  ctx.fillRect(pad.l, pad.t, cw, ch);
+
+  // Grid
+  ctx.strokeStyle = '#1e1e1e';
+  ctx.lineWidth = 1;
+  for (let i = 0; i <= 5; i++) {
+    const v = viewYMin + (viewYMax - viewYMin) * i / 5;
+    const y = toY(v);
+    ctx.beginPath(); ctx.moveTo(pad.l, y); ctx.lineTo(pad.l + cw, y); ctx.stroke();
+    ctx.fillStyle = '#666';
+    ctx.font = '11px sans-serif';
+    ctx.textAlign = 'right';
+    ctx.fillText(v < 10 ? v.toFixed(3) : v.toFixed(0), pad.l - 8, y + 4);
+  }
+  // Vertical grid lines
+  const xTicks = Math.min(10, validData.length);
+  for (let i = 1; i < xTicks; i++) {
+    const xi = viewXMin + (viewXMax - viewXMin) * i / xTicks;
+    const x = toX(xi);
+    ctx.beginPath(); ctx.moveTo(x, pad.t); ctx.lineTo(x, pad.t + ch); ctx.stroke();
+    ctx.fillStyle = '#555';
+    ctx.font = '10px sans-serif';
+    ctx.textAlign = 'center';
+    ctx.fillText(Math.round(xi), x, pad.t + ch + 14);
+  }
+
+  // Threshold lines (for TTFT/TTFP metrics)
+  if (metric === 'ttft_s' || metric === 'ttfp_s') {
+    const th = getTTFTThresholds();
+    const thLines = [
+      {ms: th.green, color: '#22c55e'},
+      {ms: th.yellow, color: '#eab308'},
+      {ms: th.orange, color: '#f97316'},
+    ];
+    for (const tl of thLines) {
+      const val = tl.ms / 1000;
+      if (val >= viewYMin && val <= viewYMax) {
+        const y = toY(val);
+        ctx.strokeStyle = tl.color;
+        ctx.globalAlpha = 0.3;
+        ctx.setLineDash([6,4]);
+        ctx.beginPath(); ctx.moveTo(pad.l, y); ctx.lineTo(pad.l + cw, y); ctx.stroke();
+        ctx.setLineDash([]);
+        ctx.globalAlpha = 1;
+        ctx.fillStyle = tl.color;
+        ctx.font = '9px sans-serif';
+        ctx.textAlign = 'left';
+        ctx.fillText(tl.ms + 'ms', pad.l + cw + 4, y + 3);
+      }
+    }
+  }
+
+  // Axes
+  ctx.strokeStyle = '#333';
+  ctx.lineWidth = 1;
+  ctx.beginPath();
+  ctx.moveTo(pad.l, pad.t); ctx.lineTo(pad.l, pad.t + ch); ctx.lineTo(pad.l + cw, pad.t + ch);
+  ctx.stroke();
+
+  // X axis label
+  ctx.fillStyle = '#444';
+  ctx.font = '11px sans-serif';
+  ctx.textAlign = 'center';
+  const metricLabels = {ttft_s:'TTFT (s)',ttfp_s:'TTFP (s)',tokens_per_second:'Tokens/sec',total_duration_s:'Duration (s)',conv_size_tokens:'Conv Size (tokens)'};
+  ctx.fillText(metricLabels[metric] || metric, pad.l + cw/2, H - 6);
+
+  // Group by bot
+  const byBot = {};
+  for (let i = 0; i < validData.length; i++) {
+    const d = validData[i];
+    if (!byBot[d.bot_id]) byBot[d.bot_id] = [];
+    byBot[d.bot_id].push({idx: i, val: d[metric], data: d});
+  }
+
+  // Collect dot positions for tooltip
+  const chartDotsForTooltip = [];
+
+  // Draw per-bot
+  for (const [bid, pts] of Object.entries(byBot)) {
+    const color = botState[bid]?.color || '#888';
+
+    // Line
+    ctx.strokeStyle = color;
+    ctx.lineWidth = 2.5;
+    ctx.globalAlpha = 0.85;
+    ctx.lineJoin = 'round';
+    ctx.lineCap = 'round';
+    ctx.beginPath();
+    pts.forEach((p, i) => {
+      const x = toX(p.idx), y = toY(p.val);
+      i === 0 ? ctx.moveTo(x, y) : ctx.lineTo(x, y);
+    });
+    ctx.stroke();
+    ctx.globalAlpha = 1;
+
+    // Dots
+    for (const p of pts) {
+      const x = toX(p.idx), y = toY(p.val);
+      if (x < pad.l - 8 || x > pad.l + cw + 8 || y < pad.t - 8 || y > pad.t + ch + 8) continue;
+      const dotColor = (metric === 'ttft_s' || metric === 'ttfp_s') ? ttftDotColor(p.val) : color;
+      // Outer glow
+      ctx.fillStyle = dotColor;
+      ctx.globalAlpha = 0.25;
+      ctx.beginPath();
+      ctx.arc(x, y, 8, 0, Math.PI * 2);
+      ctx.fill();
+      // Inner dot
+      ctx.globalAlpha = 1;
+      ctx.fillStyle = dotColor;
+      ctx.beginPath();
+      ctx.arc(x, y, 5, 0, Math.PI * 2);
+      ctx.fill();
+      // White center
+      ctx.fillStyle = '#000';
+      ctx.beginPath();
+      ctx.arc(x, y, 2, 0, Math.PI * 2);
+      ctx.fill();
+      // Track for tooltip
+      chartDotsForTooltip.push({x, y, bid, val: p.val, data: p.data, color});
+    }
+  }
+
+  // Legend — pill-style background
+  ctx.font = '12px sans-serif';
+  let lx = pad.l + 10;
+  const ly = pad.t + 6;
+  // Background bar
+  const totalLegendW = Object.keys(byBot).reduce((s, bid) => s + ctx.measureText(bid).width + 40, 0);
+  ctx.fillStyle = 'rgba(0,0,0,0.6)';
+  ctx.beginPath();
+  ctx.roundRect(lx - 6, ly - 2, totalLegendW + 8, 20, 4);
+  ctx.fill();
+  for (const bid of Object.keys(byBot)) {
+    const color = botState[bid]?.color || '#888';
+    ctx.fillStyle = color;
+    ctx.beginPath();
+    ctx.arc(lx + 5, ly + 8, 5, 0, Math.PI * 2);
+    ctx.fill();
+    ctx.fillStyle = '#bbb';
+    ctx.textAlign = 'left';
+    ctx.fillText(bid, lx + 14, ly + 12);
+    lx += ctx.measureText(bid).width + 40;
+  }
+
+  // Store dot positions for tooltip
+  canvas._chartDots = chartDotsForTooltip;
+  canvas._chartMetric = metric;
+  canvas._chartPad = pad;
+  canvas._chartDims = {cw, ch};
+}
+
+// Chart mouse interactions
+(function() {
+  const canvas = document.getElementById('full-chart-canvas');
+  const tooltip = document.getElementById('chart-tooltip');
+  if (!canvas) return;
+
+  canvas.addEventListener('wheel', (e) => {
+    e.preventDefault();
+    const zoomFactor = e.deltaY > 0 ? 1.15 : 0.87;
+    const rect = canvas.getBoundingClientRect();
+    const mx = (e.clientX - rect.left) / rect.width;
+    const my = (e.clientY - rect.top) / rect.height;
+
+    const xRange = chartZoom.xMax - chartZoom.xMin;
+    const yRange = chartZoom.yMax - chartZoom.yMin;
+    const newXRange = Math.min(1, xRange * zoomFactor);
+    const newYRange = Math.min(1, yRange * zoomFactor);
+
+    chartZoom.xMin = Math.max(0, chartZoom.xMin + (xRange - newXRange) * mx);
+    chartZoom.xMax = Math.min(1, chartZoom.xMin + newXRange);
+    chartZoom.xMin = chartZoom.xMax - newXRange;
+    if (chartZoom.xMin < 0) { chartZoom.xMin = 0; chartZoom.xMax = newXRange; }
+
+    chartZoom.yMin = Math.max(0, chartZoom.yMin + (yRange - newYRange) * (1 - my));
+    chartZoom.yMax = Math.min(1, chartZoom.yMin + newYRange);
+    chartZoom.yMin = chartZoom.yMax - newYRange;
+    if (chartZoom.yMin < 0) { chartZoom.yMin = 0; chartZoom.yMax = newYRange; }
+
+    drawFullChart();
+  }, {passive: false});
+
+  canvas.addEventListener('mousedown', (e) => {
+    chartDragging = true;
+    chartDragStart = {x: e.clientX, y: e.clientY};
+    chartDragZoomStart = {...chartZoom};
+    canvas.style.cursor = 'grabbing';
+  });
+
+  window.addEventListener('mousemove', (e) => {
+    if (chartDragging) {
+      const rect = canvas.getBoundingClientRect();
+      const dx = (e.clientX - chartDragStart.x) / rect.width;
+      const dy = (e.clientY - chartDragStart.y) / rect.height;
+      const xRange = chartDragZoomStart.xMax - chartDragZoomStart.xMin;
+      const yRange = chartDragZoomStart.yMax - chartDragZoomStart.yMin;
+
+      let newXMin = chartDragZoomStart.xMin - dx * xRange;
+      let newYMin = chartDragZoomStart.yMin + dy * yRange;
+      newXMin = Math.max(0, Math.min(1 - xRange, newXMin));
+      newYMin = Math.max(0, Math.min(1 - yRange, newYMin));
+
+      chartZoom.xMin = newXMin;
+      chartZoom.xMax = newXMin + xRange;
+      chartZoom.yMin = newYMin;
+      chartZoom.yMax = newYMin + yRange;
+      drawFullChart();
+      return;
+    }
+
+    // Tooltip on hover
+    if (!canvas._chartDots || !tooltip) return;
+    const rect = canvas.getBoundingClientRect();
+    const dpr = window.devicePixelRatio || 1;
+    const mx = (e.clientX - rect.left);
+    const my = (e.clientY - rect.top);
+
+    let closest = null;
+    let closestDist = Infinity;
+    for (const dot of canvas._chartDots) {
+      // dot x/y are in CSS pixels (pre-dpr scale)
+      const dx = mx - dot.x;
+      const dy = my - dot.y;
+      const dist = Math.sqrt(dx*dx + dy*dy);
+      if (dist < closestDist) { closestDist = dist; closest = dot; }
+    }
+
+    if (closest && closestDist < 20) {
+      const d = closest.data;
+      const metric = canvas._chartMetric;
+      const metricLabels = {ttft_s:'TTFT',ttfp_s:'TTFP',tokens_per_second:'Tok/s',total_duration_s:'Duration',conv_size_tokens:'Conv Size'};
+      const valFmt = closest.val < 10 ? closest.val.toFixed(3) : closest.val.toFixed(0);
+      tooltip.innerHTML = `<span style="color:${closest.color};font-weight:700">${closest.bid}</span> &middot; Seq ${d.message_seq}<br>`
+        + `<span style="color:#fff">${metricLabels[metric]}: ${valFmt}</span><br>`
+        + `TTFT: ${d.ttft_s !== null ? d.ttft_s.toFixed(3)+'s' : '—'} &middot; ${d.tokens_per_second > 0 ? d.tokens_per_second.toFixed(1)+' tok/s' : ''}<br>`
+        + `Conv: ${d.conv_size_tokens} &middot; Compl: ${d.completion_tokens}`;
+      tooltip.style.display = 'block';
+      // Position tooltip near dot but keep in bounds
+      let tx = closest.x + 14;
+      let ty = closest.y - 10;
+      if (tx + 200 > rect.width) tx = closest.x - 210;
+      if (ty < 0) ty = 10;
+      tooltip.style.left = tx + 'px';
+      tooltip.style.top = ty + 'px';
+      canvas.style.cursor = 'crosshair';
+    } else {
+      tooltip.style.display = 'none';
+      if (!chartDragging) canvas.style.cursor = 'grab';
+    }
+  });
+
+  window.addEventListener('mouseup', () => {
+    if (chartDragging) {
+      chartDragging = false;
+      canvas.style.cursor = 'grab';
+    }
+  });
+
+  canvas.addEventListener('mouseleave', () => {
+    if (tooltip) tooltip.style.display = 'none';
+  });
+
+  canvas.style.cursor = 'grab';
+})();
+
+async function exportJSON() {
+  const r = await fetch('/api/export');
+  const data = await r.json();
+  const blob = new Blob([JSON.stringify(data, null, 2)], {type: 'application/json'});
+  const url = URL.createObjectURL(blob);
+  const a = document.createElement('a');
+  a.href = url;
+  a.download = `vlm_bench_${new Date().toISOString().slice(0,19).replace(/:/g,'-')}.json`;
+  a.click();
+  URL.revokeObjectURL(url);
+}
+
+// ── Init ──
+buildGrid(numBots);
+connectSSE();
+</script>
+
+</body>
+</html>"""
+
+
+if __name__ == "__main__":
+    app.run(host="0.0.0.0", port=8501, debug=False, threaded=True)

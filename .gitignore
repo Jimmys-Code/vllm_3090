@@ -4,7 +4,11 @@ models/
 
 # Model files
 *.gguf
+*.safetensors
 Qwen3.5-27B-AWQ-4bit/
+Qwen3.5-27B-AWQ-BF16-INT4/
+Qwen3.5-27B-GPTQ-Int4/
+Qwen3.5-27B/
 
 # Claude Code
 .claude/
