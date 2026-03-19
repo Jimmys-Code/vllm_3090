@@ -35,6 +35,57 @@ DEFAULT_CONFIG = {
 
 PUNCTUATION = set(".,;:!?")
 
+# ── RAG simulation word pool (matches web_conc.py) ───────────────────────────
+
+RAG_WORDS = (
+    "the of and to a in is that it was for on are with as his they be at one "
+    "have this from by hot but some what there we can out other were all your "
+    "when up use word how said an each she which do their time if will way about "
+    "many then them would write like so these her long make thing see him two has "
+    "look more day could go come did my sound no most number who over know water "
+    "than call first may down side been now find head stand own page should country "
+    "found answer school grow study still learn plant cover food sun four thought "
+    "let keep eye never last door between city tree cross since hard start might "
+    "story saw far sea draw left late run while press close night real life few "
+    "stop open seem together next white children begin got walk example ease paper "
+    "often always music those both mark book letter until mile river car feet care "
+    "second group carry took rain eat room friend began idea fish mountain north "
+    "once base hear horse cut sure watch color face wood main enough plain girl "
+    "usual young ready above ever red list though feel talk bird soon body dog "
+    "family direct pose leave song measure state product black short numeral class "
+    "wind question happen complete ship area half rock order fire south problem "
+    "piece told knew pass farm top whole king size heard best hour better true "
+    "during hundred remember step early hold west ground interest reach fast verb "
+    "sing listen six table travel less morning ten simple several vowel toward war "
+    "lay against pattern slow center love person money serve appear road map science "
+    "rule govern pull cold notice voice fall power town fine fly unit lead cry dark "
+    "machine note wait plan figure star box noun field rest correct able pound done "
+    "beauty drive stood contain front teach week final gave green oh quick develop "
+    "sleep warm free minute strong special mind behind clear tail produce fact street "
+    "inch lot nothing course stay wheel full force blue object decide surface deep "
+    "moon island foot yet busy test record boat common gold possible plane age dry "
+    "wonder laugh thousand ago ran check game shape yes miss brought heat snow bed "
+    "bring sit perhaps fill east weight language among"
+).split()
+
+
+def generate_rag_context(token_count):
+    """Generate random filler text to simulate RAG retrieval context."""
+    words = []
+    sentence_len = random.randint(8, 20)
+    for i in range(token_count):
+        word = random.choice(RAG_WORDS)
+        if i == 0 or len(words) >= sentence_len:
+            word = word.capitalize()
+            if words:
+                words[-1] += "."
+            sentence_len = len(words) + random.randint(8, 20)
+        words.append(word)
+    if words:
+        words[-1] += "."
+    return " ".join(words)
+
+
 SAMPLE_MESSAGES = [
     "What is the capital of France?",
     "Explain quantum computing in simple terms.",
@@ -133,6 +184,15 @@ def bot_worker(bot, on_metric):
         if sys_prompt:
             api_messages.append({"role": "system", "content": sys_prompt})
         api_messages.extend({"role": m["role"], "content": m["content"]} for m in bot.messages)
+
+        # RAG simulation: prepend random context to the last user message (not stored in history)
+        rag_words = bot.config.get("rag_words", 0)
+        if rag_words > 0 and api_messages and api_messages[-1]["role"] == "user":
+            rag_text = generate_rag_context(rag_words)
+            api_messages[-1] = {
+                "role": "user",
+                "content": f"Context:\n{rag_text}\n\nQuestion: {api_messages[-1]['content']}",
+            }
 
         payload = json.dumps({
             "model": bot.config["model"],
@@ -606,6 +666,7 @@ def main():
     parser.add_argument("--temperature", type=float, default=0.7)
     parser.add_argument("--max-tokens", type=int, default=4096)
     parser.add_argument("--thinking", action="store_true", help="Enable thinking mode")
+    parser.add_argument("--rag-words", type=int, default=0, help="RAG simulation: prepend N random words to each user message (default: 0 = disabled)")
     args = parser.parse_args()
 
     config = {
@@ -615,10 +676,12 @@ def main():
         "temperature": args.temperature,
         "max_tokens": args.max_tokens,
         "enable_thinking": args.thinking,
+        "rag_words": args.rag_words,
     }
 
+    rag_info = f"  |  [bold]RAG:[/] {args.rag_words} words" if args.rag_words > 0 else ""
     console.print(Panel(
-        f"[bold]Bots:[/] {args.num_bots}  |  [bold]Duration:[/] {args.duration}s  |  [bold]URL:[/] {config['api_url']}",
+        f"[bold]Bots:[/] {args.num_bots}  |  [bold]Duration:[/] {args.duration}s  |  [bold]URL:[/] {config['api_url']}{rag_info}",
         title="CLI Concurrency Benchmark",
         border_style="blue",
     ))

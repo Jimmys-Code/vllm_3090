@@ -443,3 +443,42 @@ docker run -d --name sglang-qwen --gpus all \
 **Remaining issue:** Single worst-case TTFT spike 676-941ms. This is inherent to burst scheduling when all bots finish simultaneously. May be reducible with chunked-prefill-size.
 
 ---
+
+## Attempt 12 — CLOSE — 2026-03-19
+
+**Config from Attempt 11 + `--chunked-prefill-size 3072`.** Made TTFT worse (avg 245ms, P95 528ms). TPS 31.0 with better min (24.9). Default 4096 remains better.
+
+---
+
+## Attempt 13 — FAIL — 2026-03-19
+
+**Config from Attempt 11 + `--enable-mixed-chunk`.** TPS jumped to 33.8 but only 95 messages (vs 180) — responses were much longer. TTFT avg 303ms, worse. Not useful.
+
+---
+
+## === RAG BENCHMARK MODE ENABLED (--rag-words 200) ===
+
+All benchmarks from here use `--rag-words 200` to simulate realistic RAG context injection (~200 random words prepended to each user message, not stored in history).
+
+---
+
+## Attempt 14 — FAIL (RAG Baseline) — 2026-03-19
+
+**Config:** Same as Attempt 11 (best non-RAG config). First RAG benchmark.
+
+**Results (5 concurrent users, 60s, --rag-words 200):**
+| Metric | Avg | Min | P50 | P95 | Max | Target | Status |
+|--------|-----|-----|-----|-----|-----|--------|--------|
+| TTFT | 477ms | 203ms | 390ms | 951ms | 1683ms | <600ms | **FAIL** |
+| TPS | 25.8 | 15.7 | 24.7 | 38.1 | 55.6 | >30 | **FAIL** |
+
+**Notes:**
+- RAG adds ~200 tokens to each prefill → 2.5x worse TTFT, 16% worse TPS
+- TTFT avg: 188→477ms, P95: 320→951ms, max: 676→1683ms
+- TPS avg: 30.9→25.8
+- 135 messages (vs 180 without RAG)
+- Need to optimize for larger prefills
+
+**Next:** Try NGRAM speculative decoding, chunked-prefill-size tuning, mem-fraction adjustments
+
+---

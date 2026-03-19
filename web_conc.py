@@ -20,7 +20,13 @@ config = {
     "temperature": 0.7,
     "max_tokens": 4096,
     "enable_thinking": False,
-    "num_bots": 10,
+    "num_bots": 20,
+    "rag_enabled": True,
+    "rag_tokens_min": 500,
+    "rag_tokens_max": 2000,
+    "sys_padding_enabled": True,
+    "sys_padding_min": 500,
+    "sys_padding_max": 2000,
 }
 
 bots = {}           # bot_id -> BotState
@@ -29,9 +35,58 @@ global_sse_lock = threading.Lock()
 
 PUNCTUATION = set(".,;:!?")
 
+# ── RAG simulation word pool ─────────────────────────────────────────────────
+RAG_WORDS = (
+    "the of and to a in is that it was for on are with as his they be at one "
+    "have this from by hot but some what there we can out other were all your "
+    "when up use word how said an each she which do their time if will way about "
+    "many then them would write like so these her long make thing see him two has "
+    "look more day could go come did my sound no most number who over know water "
+    "than call first may down side been now find head stand own page should country "
+    "found answer school grow study still learn plant cover food sun four thought "
+    "let keep eye never last door between city tree cross since hard start might "
+    "story saw far sea draw left late run while press close night real life few "
+    "stop open seem together next white children begin got walk example ease paper "
+    "often always music those both mark book letter until mile river car feet care "
+    "second group carry took rain eat room friend began idea fish mountain north "
+    "once base hear horse cut sure watch color face wood main enough plain girl "
+    "usual young ready above ever red list though feel talk bird soon body dog "
+    "family direct pose leave song measure state product black short numeral class "
+    "wind question happen complete ship area half rock order fire south problem "
+    "piece told knew pass farm top whole king size heard best hour better true "
+    "during hundred remember step early hold west ground interest reach fast verb "
+    "sing listen six table travel less morning ten simple several vowel toward war "
+    "lay against pattern slow center love person money serve appear road map science "
+    "rule govern pull cold notice voice fall power town fine fly unit lead cry dark "
+    "machine note wait plan figure star box noun field rest correct able pound done "
+    "beauty drive stood contain front teach week final gave green oh quick develop "
+    "sleep warm free minute strong special mind behind clear tail produce fact street "
+    "inch lot nothing course stay wheel full force blue object decide surface deep "
+    "moon island foot yet busy test record boat common gold possible plane age dry "
+    "wonder laugh thousand ago ran check game shape yes miss brought heat snow bed "
+    "bring sit perhaps fill east weight language among"
+).split()
+
+
+def generate_rag_context(token_count):
+    """Generate random filler text to simulate RAG retrieval context."""
+    words = []
+    sentence_len = random.randint(8, 20)
+    for i in range(token_count):
+        word = random.choice(RAG_WORDS)
+        if i == 0 or len(words) >= sentence_len:
+            word = word.capitalize()
+            if words:
+                words[-1] += "."
+            sentence_len = len(words) + random.randint(8, 20)
+        words.append(word)
+    if words:
+        words[-1] += "."
+    return " ".join(words)
+
 
 class BotState:
-    def __init__(self, bot_id):
+    def __init__(self, bot_id, sys_padding=""):
         self.bot_id = bot_id
         self.messages = []          # conversation history
         self.msg_queue = queue.Queue()
@@ -40,6 +95,7 @@ class BotState:
         self.lock = threading.Lock()
         self.thread = None
         self.alive = True
+        self.sys_padding = sys_padding  # unique random filler for this bot's system prompt
 
     def stop(self):
         self.alive = False
@@ -86,9 +142,23 @@ def bot_worker(bot):
         # Build API payload
         api_messages = []
         sys_prompt = config.get("system_prompt", "")
+        # Append bot's unique padding to simulate per-user system prompt tokens
+        if bot.sys_padding:
+            sys_prompt = f"{sys_prompt}\n\nUser context:\n{bot.sys_padding}" if sys_prompt else bot.sys_padding
         if sys_prompt:
             api_messages.append({"role": "system", "content": sys_prompt})
         api_messages.extend({"role": m["role"], "content": m["content"]} for m in bot.messages)
+
+        # RAG simulation: prepend random context to the last user message content (not stored in history)
+        if config.get("rag_enabled") and api_messages and api_messages[-1]["role"] == "user":
+            rag_min = config.get("rag_tokens_min", 500)
+            rag_max = config.get("rag_tokens_max", 2000)
+            rag_token_count = random.randint(rag_min, rag_max)
+            rag_text = generate_rag_context(rag_token_count)
+            api_messages[-1] = {
+                "role": "user",
+                "content": f"Context:\n{rag_text}\n\nQuestion: {api_messages[-1]['content']}",
+            }
 
         payload = json.dumps({
             "model": config["model"],
@@ -240,7 +310,14 @@ def init_bots(n):
     bots = {}
     for i in range(n):
         bid = f"bot_{i}"
-        b = BotState(bid)
+        # Generate unique system prompt padding for this bot
+        padding = ""
+        if config.get("sys_padding_enabled"):
+            pad_min = config.get("sys_padding_min", 500)
+            pad_max = config.get("sys_padding_max", 2000)
+            pad_count = random.randint(pad_min, pad_max)
+            padding = generate_rag_context(pad_count)
+        b = BotState(bid, sys_padding=padding)
         b.thread = threading.Thread(target=bot_worker, args=(b,), daemon=True)
         b.thread.start()
         bots[bid] = b
@@ -257,7 +334,9 @@ def update_config():
     body = request.json
     old_num = config["num_bots"]
     for k in ("api_url", "model", "system_prompt", "temperature",
-              "max_tokens", "enable_thinking", "num_bots"):
+              "max_tokens", "enable_thinking", "num_bots",
+              "rag_enabled", "rag_tokens_min", "rag_tokens_max",
+              "sys_padding_enabled", "sys_padding_min", "sys_padding_max"):
         if k in body:
             config[k] = body[k]
     if config["num_bots"] != old_num:
@@ -778,6 +857,38 @@ body{font-family:-apple-system,BlinkMacSystemFont,'Segoe UI',sans-serif;backgrou
       <input type="number" id="cfgBots" min="1" max="64" value="20">
     </div>
 
+    <div class="section-lbl">RAG Simulation</div>
+    <div class="toggle-row">
+      <label>RAG Mode</label>
+      <label class="toggle"><input type="checkbox" id="cfgRag" checked><span class="sl"></span></label>
+    </div>
+    <div>
+      <label>Min Tokens: <span id="ragMinVal">500</span></label>
+      <input type="range" id="cfgRagMin" min="100" max="8000" step="100" value="500"
+             oninput="document.getElementById('ragMinVal').textContent=this.value;if(parseInt(this.value)>parseInt(document.getElementById('cfgRagMax').value)){document.getElementById('cfgRagMax').value=this.value;document.getElementById('ragMaxVal').textContent=this.value}">
+    </div>
+    <div>
+      <label>Max Tokens: <span id="ragMaxVal">2000</span></label>
+      <input type="range" id="cfgRagMax" min="100" max="8000" step="100" value="2000"
+             oninput="document.getElementById('ragMaxVal').textContent=this.value;if(parseInt(this.value)<parseInt(document.getElementById('cfgRagMin').value)){document.getElementById('cfgRagMin').value=this.value;document.getElementById('ragMinVal').textContent=this.value}">
+    </div>
+
+    <div class="section-lbl">System Prompt Padding</div>
+    <div class="toggle-row">
+      <label>Unique Sys Prompts</label>
+      <label class="toggle"><input type="checkbox" id="cfgSysPad" checked><span class="sl"></span></label>
+    </div>
+    <div>
+      <label>Min Tokens: <span id="sysPadMinVal">500</span></label>
+      <input type="range" id="cfgSysPadMin" min="100" max="8000" step="100" value="500"
+             oninput="document.getElementById('sysPadMinVal').textContent=this.value;if(parseInt(this.value)>parseInt(document.getElementById('cfgSysPadMax').value)){document.getElementById('cfgSysPadMax').value=this.value;document.getElementById('sysPadMaxVal').textContent=this.value}">
+    </div>
+    <div>
+      <label>Max Tokens: <span id="sysPadMaxVal">2000</span></label>
+      <input type="range" id="cfgSysPadMax" min="100" max="8000" step="100" value="2000"
+             oninput="document.getElementById('sysPadMaxVal').textContent=this.value;if(parseInt(this.value)<parseInt(document.getElementById('cfgSysPadMin').value)){document.getElementById('cfgSysPadMin').value=this.value;document.getElementById('sysPadMinVal').textContent=this.value}">
+    </div>
+
     <div class="section-lbl">Stagger</div>
     <div>
       <label>Spread (seconds): <span id="spreadVal">5.0</span></label>
@@ -1118,6 +1229,12 @@ async function applyConfig() {
     max_tokens: parseInt(document.getElementById('cfgMaxTok').value),
     enable_thinking: document.getElementById('cfgThinking').checked,
     num_bots: parseInt(document.getElementById('cfgBots').value),
+    rag_enabled: document.getElementById('cfgRag').checked,
+    rag_tokens_min: parseInt(document.getElementById('cfgRagMin').value),
+    rag_tokens_max: parseInt(document.getElementById('cfgRagMax').value),
+    sys_padding_enabled: document.getElementById('cfgSysPad').checked,
+    sys_padding_min: parseInt(document.getElementById('cfgSysPadMin').value),
+    sys_padding_max: parseInt(document.getElementById('cfgSysPadMax').value),
   };
   const r = await fetch('/api/config', {method:'POST', headers:{'Content-Type':'application/json'}, body:JSON.stringify(body)});
   const d = await r.json();

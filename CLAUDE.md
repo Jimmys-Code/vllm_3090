@@ -17,13 +17,15 @@ Focus **exclusively on SGLang** — do NOT use or test vLLM.
 
 | Metric | Target | Stretch Goal | How to measure |
 |--------|--------|-------------|----------------|
-| TTFT | < 600 ms (no spikes) | < 300 ms | `bench.py` worst case across all users |
-| TPS | > 30 tok/s | > 40 tok/s | `bench.py` worst case concurrent |
-| Concurrency | 5 simultaneous users | 10 users | `bench.py -n 5` / `-n 10` |
+| TTFT | < 600 ms (no spikes) | < 300 ms | `bench.py --rag-words 200` worst case across all users |
+| TPS | > 30 tok/s | > 40 tok/s | `bench.py --rag-words 200` worst case concurrent |
+| Concurrency | 5 simultaneous users | 10 users | `bench.py -n 5 --rag-words 200` / `-n 10 --rag-words 200` |
 | Max Context | 12,000 tokens minimum | — | `--context-length 12000` (this is the max context window, not a per-request limit) |
 | VRAM | fits in 40 GB | — | `nvidia-smi` |
 
 **TTFT priority:** No single response should spike above 600ms. Ideally all < 500ms, stretch < 300ms.
+
+**RAG simulation:** All benchmarks MUST use `--rag-words 200` to simulate realistic RAG context injection. This prepends ~200 random words to each user message (not stored in conversation history), simulating retrieval-augmented generation workloads. Without this, benchmarks are unrealistically easy because the system prompt is tiny.
 
 ---
 
@@ -222,11 +224,11 @@ docker stop sglang-qwen 2>/dev/null; docker rm sglang-qwen 2>/dev/null
 # Wait for ready
 until curl -sf http://localhost:8000/health; do sleep 5; done
 
-# Benchmark 5 concurrent users, 60 seconds
-python3 bench.py -n 5 -d 60
+# Benchmark 5 concurrent users, 60 seconds, with RAG simulation
+python3 bench.py -n 5 -d 60 --rag-words 200
 
 # Stretch: 10 concurrent users
-python3 bench.py -n 10 -d 60
+python3 bench.py -n 10 -d 60 --rag-words 200
 
 # VRAM check
 nvidia-smi --query-gpu=memory.used,memory.total --format=csv
