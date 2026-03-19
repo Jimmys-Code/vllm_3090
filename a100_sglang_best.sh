@@ -1,11 +1,8 @@
 #!/bin/bash
-# Best SGLang config — Attempt 11 (2026-03-19)
-# Without RAG: TTFT avg 169-188ms, P95 276-320ms, TPS avg 30.8-30.9
-# Key optimizations:
-#   - mamba-ssm-dtype float16 (halves SSM state per slot)
-#   - mamba-scheduler-strategy extra_buffer (enables overlap scheduling)
-#   - page-size 64 (required for extra_buffer)
-#   - mem-fraction-static 0.91 (sweet spot for A100 40GB)
+# Best SGLang config for RAG workloads — 2026-03-20
+# 5 concurrent users + 200-word RAG context
+# TTFT avg ~440ms, P95 ~750ms (consistent), TPS avg ~27-29
+# Key: extra_buffer, page-size 128, track-interval 512, moe_wna16, torch-compile
 
 docker stop sglang-qwen 2>/dev/null; docker rm sglang-qwen 2>/dev/null
 
@@ -22,12 +19,16 @@ docker run -d --name sglang-qwen --gpus all \
         --mem-fraction-static 0.91 \
         --mamba-ssm-dtype float16 \
         --mamba-scheduler-strategy extra_buffer \
-        --page-size 64 \
+        --page-size 128 \
+        --mamba-track-interval 512 \
+        --quantization moe_wna16 \
+        --enable-torch-compile \
+        --enable-piecewise-cuda-graph \
         --host 0.0.0.0 \
         --port 30000
 
 echo "Waiting for server..."
-for i in $(seq 1 120); do
+for i in $(seq 1 180); do
     curl -sf http://localhost:8000/health > /dev/null 2>&1 && echo "READY" && break
     sleep 5
 done

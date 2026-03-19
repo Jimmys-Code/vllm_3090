@@ -482,3 +482,64 @@ All benchmarks from here use `--rag-words 200` to simulate realistic RAG context
 **Next:** Try NGRAM speculative decoding, chunked-prefill-size tuning, mem-fraction adjustments
 
 ---
+
+## Attempts 15-33 — RAG Optimization Summary — 2026-03-19/20
+
+Tested many configs with RAG. Key findings:
+- **fp8 KV** (A19): TPS 29.2 peak but high variance, TTFT similar
+- **torch compile + piecewise CUDA graph** (A28): +2-3 TPS boost
+- **moe_wna16** (A32): Officially recommended, slight TPS help
+- **NEXTN speculative** (A34): TPS 34.4 **PASSES** but TTFT 1365ms — too much prefill overhead, OOM at 0.91
+- **NGRAM speculative**: Crashed (topk bug)
+- **AWQ model**: Crashed (Marlin alignment bug)
+- **Nightly dev image**: Similar performance, no clear improvement
+- **CUDA IPC transport**: Made everything worse
+- **Various mem-fraction (0.82-0.93)**: 0.91 remains sweet spot
+
+---
+
+## Attempt 36+ — Mamba Track Interval Sweep — 2026-03-20
+
+**Key insight:** `--mamba-track-interval` controls how often GDN state is checkpointed. This directly affects the sawtooth TTFT pattern — between checkpoints, more state must be recomputed.
+
+**Config base:** 0.91 bf16, extra_buffer, page-size 64, moe_wna16, torch-compile, piecewise-cuda-graph
+
+**Interval sweep results (3 runs each, RAG 200 words, 5 users):**
+
+| Interval | TTFT avg range | TTFT P95 range | Best max spike | TPS avg range |
+|----------|---------------|----------------|----------------|---------------|
+| 64 | 379-550ms | 686-1044ms | 1317ms | 24.9-31.7 |
+| 128 | 450-511ms | 715-765ms | **768ms** | 24.8-29.5 |
+| 320 | 382-497ms | 664-814ms | **780ms** | 25.8-27.3 |
+| **512** | **374-455ms** | **708-791ms** | **697ms** | 25.3-27.5 |
+
+**Interval=512 5-run statistics:**
+| Run | TTFT avg | TTFT P95 | TTFT max | TPS avg |
+|-----|----------|----------|----------|---------|
+| 1 | 471ms | 807ms | 1373ms | 25.3 |
+| 2 | 457ms | 768ms | 930ms | 27.5 |
+| 3 | 375ms | 728ms | 753ms | 26.6 |
+| 4 | 424ms | 766ms | 896ms | 27.1 |
+| 5 | 408ms | 708ms | 798ms | 26.5 |
+
+**Best RAG config (interval=512):** 3/5 runs have max TTFT < 1000ms. P95 consistently 708-807ms. TPS 25.3-27.5.
+
+**Docker command (current best RAG config):**
+```bash
+docker run -d --name sglang-qwen --gpus all \
+    -p 8000:30000 --ipc=host \
+    -v /home/a100/vllm_3090/Qwen3.5-27B-GPTQ-Int4:/model \
+    lmsysorg/sglang:latest \
+    python -m sglang.launch_server \
+        --model-path /model --context-length 12000 --max-running-requests 10 \
+        --reasoning-parser qwen3 --tool-call-parser qwen3_coder \
+        --mem-fraction-static 0.91 --mamba-ssm-dtype float16 \
+        --mamba-scheduler-strategy extra_buffer --page-size 64 \
+        --mamba-track-interval 512 --quantization moe_wna16 \
+        --enable-torch-compile --enable-piecewise-cuda-graph \
+        --host 0.0.0.0 --port 30000
+```
+
+**Remaining gap:** TPS ~27 (target 30), TTFT spikes 750-1400ms (target <600ms)
+
+---
