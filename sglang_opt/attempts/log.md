@@ -392,3 +392,54 @@ docker run -d --name sglang-qwen --gpus all \
 - Sweet spot may be 0.91
 
 ---
+
+## Attempt 11 — CLOSE (NEW BEST OVERALL) — 2026-03-19
+
+**Config changes from Attempt 7:** `--mem-fraction-static 0.91` (up from 0.90)
+
+**Docker command:**
+```bash
+docker run -d --name sglang-qwen --gpus all \
+    -p 8000:30000 --ipc=host \
+    -v /home/a100/vllm_3090/Qwen3.5-27B-GPTQ-Int4:/model \
+    lmsysorg/sglang:latest \
+    python -m sglang.launch_server \
+        --model-path /model \
+        --context-length 12000 \
+        --max-running-requests 10 \
+        --reasoning-parser qwen3 \
+        --tool-call-parser qwen3_coder \
+        --mem-fraction-static 0.91 \
+        --mamba-ssm-dtype float16 \
+        --mamba-scheduler-strategy extra_buffer \
+        --page-size 64 \
+        --host 0.0.0.0 \
+        --port 30000
+```
+
+**Results Run 1 (5 concurrent users, 60s):**
+| Metric | Avg | Min | P50 | P95 | Max | Target | Status |
+|--------|-----|-----|-----|-----|-----|--------|--------|
+| TTFT | 188ms | 110ms | 160ms | 320ms | 676ms | <600ms | **CLOSE** (max 676ms) |
+| TPS | 30.9 | 20.1 | 30.7 | 35.6 | 40.8 | >30 | **PASS!** |
+
+**Results Run 2 (5 concurrent users, 60s):**
+| Metric | Avg | Min | P50 | P95 | Max | Target | Status |
+|--------|-----|-----|-----|-----|-----|--------|--------|
+| TTFT | 169ms | 107ms | 133ms | 276ms | 941ms | <600ms | **CLOSE** (max varies) |
+| TPS | 30.8 | 19.5 | 30.8 | 35.2 | 39.8 | >30 | **PASS!** |
+
+**VRAM:** 37.84 GB / 40 GB — PASS
+
+**Notes:**
+- Best overall config — sweet spot between 0.90 and 0.92
+- TPS solidly above 30 (30.8-30.9 avg), all bots above 30 TPS
+- TTFT avg 169-188ms, P50 133-160ms, P95 276-320ms — all excellent
+- Max TTFT varies: 676ms (run 1), 941ms (run 2) — random burst spike
+- The max spike is from all 5 bots sending simultaneously with 2000+ token conversations
+- 180-185 messages/60s = 171-175 msgs/min — best throughput yet
+- Per-bot avg TPS: all 30.5-31.2, per-bot avg TTFT: all 160-197ms
+
+**Remaining issue:** Single worst-case TTFT spike 676-941ms. This is inherent to burst scheduling when all bots finish simultaneously. May be reducible with chunked-prefill-size.
+
+---
