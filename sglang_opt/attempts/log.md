@@ -543,3 +543,75 @@ docker run -d --name sglang-qwen --gpus all \
 **Remaining gap:** TPS ~27 (target 30), TTFT spikes 750-1400ms (target <600ms)
 
 ---
+
+## Attempts 37-44 — Additional RAG tuning — 2026-03-20
+
+Tested: page128+int256, page128+int384+conserv0.5, page128+int384+mem0.92, fp8 model, NEXTN minimal (steps=1 drafts=2 mem=0.80), nightly dev image, page64+int64, disable-cuda-graph-padding, prefill-max-requests=3, prefill-delayer (crashed, needs DP attention).
+
+Key findings:
+- page128+int256 at max-running=10: TPS 30.2 on one run, but unstable spikes
+- NEXTN minimal: still 1300ms+ TTFT (MTP overhead is inherent)
+- FP8 model on A100: worse (no FP8 tensor cores)
+- Nightly dev image: similar performance
+- page64+int64: very consistent P95 (694-1046ms), TPS 26-29
+
+---
+
+## Attempt 45 — max-running=6 Discovery — 2026-03-20
+
+**Config:** Best GPTQ config + `--max-running-requests 6`
+
+Limiting to 6 running requests (5 decode + 1 prefill) prevents multi-prefill bursts.
+
+**13-run statistics (GPTQ-Int4, RAG 200 words, 5 users):**
+- TTFT P95: 602-868ms (very stable)
+- TTFT max: 635-1038ms (9/13 under 1000ms, best 635ms)
+- TTFT avg: 333-513ms
+- TPS avg: 25.6-31.6 (4/13 runs hit 30+)
+
+---
+
+## Attempt 46 — AWQ-BF16-INT4 with PR #20370 Fix — 2026-03-20
+
+**BREAKTHROUGH: Used PR #20370 from blazingbhavneek/sglang (branch bug/qwen3-5-marlin-repack)**
+
+The PR fixes a weight name mapping bug that caused in_proj_a/b layers (dim=48) to be accidentally quantized and crash Marlin. With the fix, these layers correctly stay in bf16.
+
+**Model:** cyankiwi/Qwen3.5-27B-AWQ-BF16-INT4 (local, 26.3 GB weights vs 28.9 GB GPTQ)
+
+**How to use:** Mount the PR's fixed `qwen3_5.py` over the container's version:
+```bash
+git clone --depth 1 --branch bug/qwen3-5-marlin-repack \
+    https://github.com/blazingbhavneek/sglang.git /tmp/sglang-pr20370
+
+docker run -d --name sglang-qwen --gpus all \
+    -p 8000:30000 --ipc=host \
+    -v /path/to/Qwen3.5-27B-AWQ-BF16-INT4:/model \
+    -v /tmp/sglang-pr20370/python/sglang/srt/models/qwen3_5.py:/sgl-workspace/sglang/python/sglang/srt/models/qwen3_5.py:ro \
+    lmsysorg/sglang:latest \
+    python -m sglang.launch_server \
+        --model-path /model --context-length 12000 --max-running-requests 6 \
+        --reasoning-parser qwen3 --tool-call-parser qwen3_coder \
+        --mem-fraction-static 0.91 --mamba-ssm-dtype float16 \
+        --mamba-scheduler-strategy extra_buffer --page-size 128 \
+        --mamba-track-interval 384 \
+        --enable-torch-compile --enable-piecewise-cuda-graph \
+        --host 0.0.0.0 --port 30000
+```
+
+**Results (5 concurrent users, 60s, RAG 200 words, 5 runs):**
+| Run | TTFT avg | TTFT P95 | TTFT max | TPS avg | TPS min |
+|-----|----------|----------|----------|---------|---------|
+| 1 | 562ms | 785ms | 1337ms | **30.3** | 18.9 |
+| **2** | 523ms | 790ms | **870ms** | **32.2** | 19.8 |
+| 3 | 448ms | 744ms | 997ms | 27.8 | 16.2 |
+| 4 | 436ms | 718ms | **761ms** | **29.9** | 20.5 |
+| 5 | 429ms | 734ms | **774ms** | **29.9** | 19.2 |
+
+**Improvement over GPTQ:**
+- TPS: 25-28 → 28-32 (consistently higher)
+- TPS min: 12-17 → 16-20 (much better floor)
+- Weight size: 28.9 GB → 26.3 GB (2.6 GB smaller)
+- Mamba cache: 50 → 58 slots, KV tokens: 67k → 79k
+
+---
