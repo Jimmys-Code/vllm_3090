@@ -14,17 +14,17 @@ app = Flask(__name__)
 # ── Global State ──────────────────────────────────────────────────────────────
 
 config = {
-    "api_url": "http://localhost:8000/v1/chat/completions",
+    "api_url": "http://localhost:8001/v1/chat/completions",
     "model": "",
     "system_prompt": "Keep all responses under 2 sentences. Sentences must be short. Long sentences are banned.",
     "temperature": 0.7,
     "max_tokens": 4096,
     "enable_thinking": False,
-    "num_bots": 20,
+    "num_bots": 5,
     "rag_enabled": True,
-    "rag_tokens_min": 500,
-    "rag_tokens_max": 2000,
-    "sys_padding_enabled": True,
+    "rag_tokens_min": 200,
+    "rag_tokens_max": 300,
+    "sys_padding_enabled": False,
     "sys_padding_min": 500,
     "sys_padding_max": 2000,
 }
@@ -160,15 +160,17 @@ def bot_worker(bot):
                 "content": f"Context:\n{rag_text}\n\nQuestion: {api_messages[-1]['content']}",
             }
 
-        payload = json.dumps({
-            "model": config["model"],
+        payload_dict = {
             "messages": api_messages,
             "max_tokens": config["max_tokens"],
             "temperature": config["temperature"],
             "stream": True,
             "stream_options": {"include_usage": True},
             "chat_template_kwargs": {"enable_thinking": config["enable_thinking"]},
-        })
+        }
+        if config.get("model"):
+            payload_dict["model"] = config["model"]
+        payload = json.dumps(payload_dict)
 
         api_url = config["api_url"]
         curl_args = ["curl", "-s", "-N", api_url,
@@ -323,7 +325,7 @@ def init_bots(n):
         bots[bid] = b
 
 
-# Start with default count
+# Auto-resolve model name and start bots
 init_bots(config["num_bots"])
 
 
@@ -825,7 +827,7 @@ body{font-family:-apple-system,BlinkMacSystemFont,'Segoe UI',sans-serif;backgrou
     <div class="section-lbl">Endpoint</div>
     <div>
       <label>API URL</label>
-      <input type="text" id="cfgUrl" value="http://localhost:8000/v1/chat/completions">
+      <input type="text" id="cfgUrl" value="http://localhost:8001/v1/chat/completions">
     </div>
     <div>
       <label>Model</label>
@@ -854,7 +856,7 @@ body{font-family:-apple-system,BlinkMacSystemFont,'Segoe UI',sans-serif;backgrou
     <div class="section-lbl">Bots</div>
     <div>
       <label>Number of Bots</label>
-      <input type="number" id="cfgBots" min="1" max="64" value="20">
+      <input type="number" id="cfgBots" min="1" max="64" value="5">
     </div>
 
     <div class="section-lbl">RAG Simulation</div>
@@ -863,20 +865,20 @@ body{font-family:-apple-system,BlinkMacSystemFont,'Segoe UI',sans-serif;backgrou
       <label class="toggle"><input type="checkbox" id="cfgRag" checked><span class="sl"></span></label>
     </div>
     <div>
-      <label>Min Tokens: <span id="ragMinVal">500</span></label>
-      <input type="range" id="cfgRagMin" min="100" max="8000" step="100" value="500"
+      <label>Min Tokens: <span id="ragMinVal">200</span></label>
+      <input type="range" id="cfgRagMin" min="100" max="8000" step="100" value="200"
              oninput="document.getElementById('ragMinVal').textContent=this.value;if(parseInt(this.value)>parseInt(document.getElementById('cfgRagMax').value)){document.getElementById('cfgRagMax').value=this.value;document.getElementById('ragMaxVal').textContent=this.value}">
     </div>
     <div>
-      <label>Max Tokens: <span id="ragMaxVal">2000</span></label>
-      <input type="range" id="cfgRagMax" min="100" max="8000" step="100" value="2000"
+      <label>Max Tokens: <span id="ragMaxVal">300</span></label>
+      <input type="range" id="cfgRagMax" min="100" max="8000" step="100" value="300"
              oninput="document.getElementById('ragMaxVal').textContent=this.value;if(parseInt(this.value)<parseInt(document.getElementById('cfgRagMin').value)){document.getElementById('cfgRagMin').value=this.value;document.getElementById('ragMinVal').textContent=this.value}">
     </div>
 
     <div class="section-lbl">System Prompt Padding</div>
     <div class="toggle-row">
       <label>Unique Sys Prompts</label>
-      <label class="toggle"><input type="checkbox" id="cfgSysPad" checked><span class="sl"></span></label>
+      <label class="toggle"><input type="checkbox" id="cfgSysPad"><span class="sl"></span></label>
     </div>
     <div>
       <label>Min Tokens: <span id="sysPadMinVal">500</span></label>
@@ -940,8 +942,8 @@ body{font-family:-apple-system,BlinkMacSystemFont,'Segoe UI',sans-serif;backgrou
 
     <div class="section-lbl">Auto-Run</div>
     <div>
-      <label>Duration (seconds): <span id="autorunDurVal">60</span></label>
-      <input type="range" id="cfgAutorunDur" min="10" max="600" step="10" value="60"
+      <label>Duration (seconds): <span id="autorunDurVal">120</span></label>
+      <input type="range" id="cfgAutorunDur" min="10" max="600" step="10" value="120"
              oninput="document.getElementById('autorunDurVal').textContent=this.value">
     </div>
     <div style="display:flex;gap:6px">
@@ -1011,7 +1013,7 @@ body{font-family:-apple-system,BlinkMacSystemFont,'Segoe UI',sans-serif;backgrou
 // ── State ──
 const BOT_COLORS = ['#3b82f6','#8b5cf6','#ef4444','#22c55e','#f59e0b','#06b6d4','#ec4899','#84cc16',
                      '#f97316','#6366f1','#14b8a6','#e11d48','#a855f7','#0ea5e9','#eab308','#10b981'];
-let numBots = 20;
+let numBots = 5;
 let botState = {};   // bot_id -> {msgs: DOM[], seqData: {}}
 let allMetrics = [];
 let evtSource = null;
