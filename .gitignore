@@ -13,3 +13,5 @@ Qwen3.5-27B/
 
 # Claude Code
 .claude/
+Qwen3.5-35B-A3B-AWQ-4bit/
+Qwen3.5-35B-A3B-GPTQ-Int4/
