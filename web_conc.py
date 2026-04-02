@@ -14,7 +14,7 @@ app = Flask(__name__)
 # ── Global State ──────────────────────────────────────────────────────────────
 
 config = {
-    "api_url": "http://localhost:8000/v1/chat/completions",
+    "api_url": "http://localhost:8001/v1/chat/completions",
     "model": "",
     "system_prompt": "Keep all responses under 2 sentences. Sentences must be short. Long sentences are banned.",
     "temperature": 0.7,
@@ -1857,4 +1857,4 @@ connectSSE();
 
 
 if __name__ == "__main__":
-    app.run(host="0.0.0.0", port=8501, debug=False, threaded=True)
+    app.run(host="0.0.0.0", port=8601, debug=False, threaded=True)
