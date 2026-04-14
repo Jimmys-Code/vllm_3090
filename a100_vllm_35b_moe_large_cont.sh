@@ -7,16 +7,15 @@ docker stop vllm-bench 2>/dev/null; docker rm vllm-bench 2>/dev/null
 docker run -d --name vllm-bench --gpus all \
     -p 8001:8000 \
     --ipc=host \
-    -v /home/a100/vllm_3090/Qwen3.5-35B-A3B-GPTQ-Int4:/model \
+    -v /home/zeus/jimmys_projects/vllm_3090/Qwen3.5-35B-A3B-GPTQ-Int4:/model \
     vllm/vllm-openai:nightly \
     /model \
-    --max-model-len 30000 \
+    --max-model-len 20000 \
     --reasoning-parser qwen3 \
     --enable-auto-tool-choice \
     --tool-call-parser qwen3_coder \
     --gpu-memory-utilization 0.95 \
     --enable-prefix-caching \
-    --max-num-seqs 10 \
     --max-num-batched-tokens 2048 \
     --mamba-ssm-cache-dtype float16 \
     --mamba-cache-mode align \
@@ -30,3 +29,5 @@ for i in $(seq 1 180); do
 done
 WAIT=$(($(date +%s)-START))
 curl -sf http://localhost:8001/health > /dev/null 2>&1 && echo "READY in ${WAIT}s" || echo "NOT READY after ${WAIT}s"
+
+docker logs -f vllm-bench

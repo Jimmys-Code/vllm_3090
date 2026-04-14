@@ -1389,10 +1389,15 @@ function drawTimeline(data) {
     return;
   }
 
-  const maxTTFT = Math.min(1.5, Math.max(...ttftData.map(d => d.ttft_s)) * 1.15);
-  const pad = {t:20, r:20, b:30, l:50};
+  const maxTTFT_ms = Math.min(1500, Math.max(...ttftData.map(d => d.ttft_s * 1000)) * 1.15);
+  const pad = {t:20, r:20, b:30, l:58};
   const cw = W - pad.l - pad.r;
   const ch = H - pad.t - pad.b;
+
+  // Compute elapsed minutes from first data point
+  const t0 = new Date(ttftData[0].timestamp).getTime();
+  const tMax = new Date(ttftData[ttftData.length - 1].timestamp).getTime();
+  const totalMinutes = (tMax - t0) / 60000;
 
   // Axes
   ctx.strokeStyle = '#222';
@@ -1403,14 +1408,14 @@ function drawTimeline(data) {
   ctx.lineTo(pad.l + cw, pad.t + ch);
   ctx.stroke();
 
-  // Y labels
-  ctx.fillStyle = '#666';
-  ctx.font = '10px sans-serif';
+  // Y labels (ms, large numbers)
+  ctx.fillStyle = '#999';
+  ctx.font = 'bold 11px sans-serif';
   ctx.textAlign = 'right';
   for (let i = 0; i <= 4; i++) {
-    const v = (maxTTFT * i / 4);
+    const v = (maxTTFT_ms * i / 4);
     const y = pad.t + ch - (ch * i / 4);
-    ctx.fillText(v.toFixed(2) + 's', pad.l - 6, y + 3);
+    ctx.fillText(Math.round(v) + ' ms', pad.l - 6, y + 4);
     if (i > 0) {
       ctx.strokeStyle = '#1e1e1e';
       ctx.beginPath();
@@ -1420,10 +1425,17 @@ function drawTimeline(data) {
     }
   }
 
-  // X label
-  ctx.fillStyle = '#444';
+  // X labels (time in minutes)
+  ctx.fillStyle = '#999';
+  ctx.font = '10px sans-serif';
   ctx.textAlign = 'center';
-  ctx.fillText('Message sequence', pad.l + cw/2, H - 4);
+  const xTickCount = Math.min(6, ttftData.length);
+  for (let i = 0; i <= xTickCount; i++) {
+    const frac = i / xTickCount;
+    const x = pad.l + frac * cw;
+    const mins = totalMinutes * frac;
+    ctx.fillText(mins.toFixed(1) + 'm', x, H - 4);
+  }
 
   // Threshold lines
   const th = getTTFTThresholds();
@@ -1433,9 +1445,9 @@ function drawTimeline(data) {
     {ms: th.orange, color: '#f97316', label: 'Orange'},
   ];
   for (const tl of thLines) {
-    const val = tl.ms / 1000;
-    if (val <= maxTTFT) {
-      const y = pad.t + ch - (val / maxTTFT) * ch;
+    const val_ms = tl.ms;
+    if (val_ms <= maxTTFT_ms) {
+      const y = pad.t + ch - (val_ms / maxTTFT_ms) * ch;
       ctx.strokeStyle = tl.color;
       ctx.globalAlpha = 0.25;
       ctx.setLineDash([4,4]);
@@ -1470,10 +1482,10 @@ function drawTimeline(data) {
     ctx.lineCap = 'round';
 
     const mapped = pts.map((p, i) => {
-      const gIdx = ttftData.indexOf(p);
+      const elapsed = tMax > t0 ? (new Date(p.timestamp).getTime() - t0) / (tMax - t0) : 0.5;
       return {
-        x: pad.l + (gIdx / (totalPts - 1)) * cw,
-        y: pad.t + ch - (p.ttft_s / maxTTFT) * ch,
+        x: pad.l + elapsed * cw,
+        y: pad.t + ch - (p.ttft_s * 1000 / maxTTFT_ms) * ch,
         ttft: p.ttft_s,
       };
     });
@@ -1550,12 +1562,17 @@ function drawFullChart() {
     return;
   }
 
-  const allVals = validData.map(d => d[metric]);
+  const isTimingMetric = (metric === 'ttft_s' || metric === 'ttfp_s');
+  const allVals = validData.map(d => isTimingMetric ? d[metric] * 1000 : d[metric]);
+  // X axis: elapsed minutes from first data point
+  const chartT0 = new Date(validData[0].timestamp).getTime();
+  const chartTMax = new Date(validData[validData.length - 1].timestamp).getTime();
+  const elapsedMins = validData.map(d => (new Date(d.timestamp).getTime() - chartT0) / 60000);
   const dataXMin = 0;
-  const dataXMax = validData.length - 1 || 1;
+  const dataXMax = elapsedMins[elapsedMins.length - 1] || 1;
   const dataYMin = 0;
   let dataYMax = Math.max(...allVals) * 1.1 || 1;
-  if (metric === 'ttft_s' || metric === 'ttfp_s') dataYMax = Math.min(1.5, dataYMax);
+  if (isTimingMetric) dataYMax = Math.min(1500, dataYMax);
 
   // Apply zoom
   const viewXMin = dataXMin + chartZoom.xMin * (dataXMax - dataXMin);
@@ -1563,7 +1580,7 @@ function drawFullChart() {
   const viewYMin = dataYMin + chartZoom.yMin * (dataYMax - dataYMin);
   const viewYMax = dataYMin + chartZoom.yMax * (dataYMax - dataYMin);
 
-  const pad = {t:30, r:30, b:40, l:60};
+  const pad = {t:30, r:30, b:40, l:72};
   const cw = W - pad.l - pad.r;
   const ch = H - pad.t - pad.b;
 
@@ -1581,25 +1598,29 @@ function drawFullChart() {
     const v = viewYMin + (viewYMax - viewYMin) * i / 5;
     const y = toY(v);
     ctx.beginPath(); ctx.moveTo(pad.l, y); ctx.lineTo(pad.l + cw, y); ctx.stroke();
-    ctx.fillStyle = '#666';
-    ctx.font = '11px sans-serif';
+    ctx.fillStyle = '#999';
+    ctx.font = 'bold 12px sans-serif';
     ctx.textAlign = 'right';
-    ctx.fillText(v < 10 ? v.toFixed(3) : v.toFixed(0), pad.l - 8, y + 4);
+    if (isTimingMetric) {
+      ctx.fillText(Math.round(v) + ' ms', pad.l - 8, y + 4);
+    } else {
+      ctx.fillText(v < 10 ? v.toFixed(2) : v.toFixed(0), pad.l - 8, y + 4);
+    }
   }
-  // Vertical grid lines
+  // Vertical grid lines (time in minutes)
   const xTicks = Math.min(10, validData.length);
   for (let i = 1; i < xTicks; i++) {
     const xi = viewXMin + (viewXMax - viewXMin) * i / xTicks;
     const x = toX(xi);
     ctx.beginPath(); ctx.moveTo(x, pad.t); ctx.lineTo(x, pad.t + ch); ctx.stroke();
-    ctx.fillStyle = '#555';
+    ctx.fillStyle = '#999';
     ctx.font = '10px sans-serif';
     ctx.textAlign = 'center';
-    ctx.fillText(Math.round(xi), x, pad.t + ch + 14);
+    ctx.fillText(xi.toFixed(1) + 'm', x, pad.t + ch + 14);
   }
 
   // Threshold lines (for TTFT/TTFP metrics)
-  if (metric === 'ttft_s' || metric === 'ttfp_s') {
+  if (isTimingMetric) {
     const th = getTTFTThresholds();
     const thLines = [
       {ms: th.green, color: '#22c55e'},
@@ -1607,7 +1628,7 @@ function drawFullChart() {
       {ms: th.orange, color: '#f97316'},
     ];
     for (const tl of thLines) {
-      const val = tl.ms / 1000;
+      const val = tl.ms;
       if (val >= viewYMin && val <= viewYMax) {
         const y = toY(val);
         ctx.strokeStyle = tl.color;
@@ -1635,15 +1656,14 @@ function drawFullChart() {
   ctx.fillStyle = '#444';
   ctx.font = '11px sans-serif';
   ctx.textAlign = 'center';
-  const metricLabels = {ttft_s:'TTFT (s)',ttfp_s:'TTFP (s)',tokens_per_second:'Tokens/sec',total_duration_s:'Duration (s)',conv_size_tokens:'Conv Size (tokens)'};
-  ctx.fillText(metricLabels[metric] || metric, pad.l + cw/2, H - 6);
+  ctx.fillText('Time (minutes)', pad.l + cw/2, H - 6);
 
   // Group by bot
   const byBot = {};
   for (let i = 0; i < validData.length; i++) {
     const d = validData[i];
     if (!byBot[d.bot_id]) byBot[d.bot_id] = [];
-    byBot[d.bot_id].push({idx: i, val: d[metric], data: d});
+    byBot[d.bot_id].push({idx: elapsedMins[i], val: isTimingMetric ? d[metric] * 1000 : d[metric], data: d});
   }
 
   // Collect dot positions for tooltip
@@ -1671,7 +1691,7 @@ function drawFullChart() {
     for (const p of pts) {
       const x = toX(p.idx), y = toY(p.val);
       if (x < pad.l - 8 || x > pad.l + cw + 8 || y < pad.t - 8 || y > pad.t + ch + 8) continue;
-      const dotColor = (metric === 'ttft_s' || metric === 'ttfp_s') ? ttftDotColor(p.val) : color;
+      const dotColor = isTimingMetric ? ttftDotColor(p.val / 1000) : color;
       // Outer glow
       ctx.fillStyle = dotColor;
       ctx.globalAlpha = 0.25;
@@ -1803,10 +1823,11 @@ function drawFullChart() {
       const d = closest.data;
       const metric = canvas._chartMetric;
       const metricLabels = {ttft_s:'TTFT',ttfp_s:'TTFP',tokens_per_second:'Tok/s',total_duration_s:'Duration',conv_size_tokens:'Conv Size'};
-      const valFmt = closest.val < 10 ? closest.val.toFixed(3) : closest.val.toFixed(0);
+      const isTime = (metric === 'ttft_s' || metric === 'ttfp_s');
+      const valFmt = isTime ? Math.round(closest.val) + ' ms' : (closest.val < 10 ? closest.val.toFixed(2) : closest.val.toFixed(0));
       tooltip.innerHTML = `<span style="color:${closest.color};font-weight:700">${closest.bid}</span> &middot; Seq ${d.message_seq}<br>`
         + `<span style="color:#fff">${metricLabels[metric]}: ${valFmt}</span><br>`
-        + `TTFT: ${d.ttft_s !== null ? d.ttft_s.toFixed(3)+'s' : '—'} &middot; ${d.tokens_per_second > 0 ? d.tokens_per_second.toFixed(1)+' tok/s' : ''}<br>`
+        + `TTFT: ${d.ttft_s !== null ? Math.round(d.ttft_s*1000)+' ms' : '—'} &middot; ${d.tokens_per_second > 0 ? d.tokens_per_second.toFixed(1)+' tok/s' : ''}<br>`
         + `Conv: ${d.conv_size_tokens} &middot; Compl: ${d.completion_tokens}`;
       tooltip.style.display = 'block';
       // Position tooltip near dot but keep in bounds
