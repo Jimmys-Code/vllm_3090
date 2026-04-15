@@ -14,7 +14,7 @@ docker run -d --name vllm-bench --gpus all \
     --reasoning-parser qwen3 \
     --enable-auto-tool-choice \
     --tool-call-parser qwen3_coder \
-    --gpu-memory-utilization 0.95 \
+    --gpu-memory-utilization 0.75 \
     --enable-prefix-caching \
     --max-num-batched-tokens 2048 \
     --mamba-ssm-cache-dtype float16 \

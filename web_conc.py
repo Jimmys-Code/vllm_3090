@@ -7,11 +7,24 @@ import queue
 import random
 import collections
 import statistics
+import requests
+import os
 from datetime import datetime, timezone
+from dotenv import load_dotenv
+
+load_dotenv(override=True)
 
 app = Flask(__name__)
 
 # ── Global State ──────────────────────────────────────────────────────────────
+
+ASR_FILES = [
+    "asr_recordings/6.wav",
+    "asr_recordings/slowest.wav",
+]
+# Pick one file at random at startup — same file used for all turns
+ASR_FILE = random.choice(ASR_FILES)
+print(f"[web_conc] Selected ASR file: {ASR_FILE}")
 
 config = {
     "api_url": "http://localhost:8001/v1/chat/completions",
@@ -27,6 +40,10 @@ config = {
     "sys_padding_enabled": False,
     "sys_padding_min": 500,
     "sys_padding_max": 2000,
+    "asr_enabled": True,
+    "asr_url": os.getenv("CANARY_URL", "http://localhost:8008/transcribe"),
+    "tts_enabled": True,
+    "tts_url": os.getenv("ZIPVOICE_URL", "http://127.0.0.1:8007"),
 }
 
 bots = {}           # bot_id -> BotState
@@ -130,6 +147,37 @@ def bot_worker(bot):
         bot.message_seq += 1
         seq = bot.message_seq
         queue_wait = time.perf_counter() - enqueue_time
+
+        # ── ASR Step ──
+        t_turn_start = time.perf_counter()
+        asr_latency = None
+        if config.get("asr_enabled"):
+            broadcast_sse({
+                "type": "asr_start", "bot_id": bot.bot_id, "seq": seq,
+                "file": os.path.basename(ASR_FILE),
+            })
+            t_asr_start = time.perf_counter()
+            try:
+                with open(ASR_FILE, 'rb') as af:
+                    asr_resp = requests.post(
+                        config["asr_url"],
+                        files={"file": (os.path.basename(ASR_FILE), af, "audio/wav")},
+                        timeout=30
+                    )
+                asr_latency = time.perf_counter() - t_asr_start
+                asr_text = asr_resp.json().get("transcription", "") if asr_resp.status_code == 200 else f"ASR Error {asr_resp.status_code}"
+                broadcast_sse({
+                    "type": "asr_done", "bot_id": bot.bot_id, "seq": seq,
+                    "latency_ms": round(asr_latency * 1000),
+                    "transcript": asr_text[:100],
+                })
+            except Exception as e:
+                asr_latency = time.perf_counter() - t_asr_start
+                broadcast_sse({
+                    "type": "asr_done", "bot_id": bot.bot_id, "seq": seq,
+                    "latency_ms": round(asr_latency * 1000),
+                    "transcript": f"ASR Error: {e}",
+                })
 
         bot.messages.append({"role": "user", "content": user_text})
 
@@ -245,11 +293,90 @@ def bot_worker(bot):
 
         t_end = time.perf_counter()
 
+        # ── TTS Step: generate first sentence ──
+        tts_latency = None
+        if config.get("tts_enabled") and content_text.strip():
+            # Extract first sentence
+            first_sentence = content_text.strip()
+            for end_char in '.!?':
+                idx = first_sentence.find(end_char)
+                if idx != -1:
+                    first_sentence = first_sentence[:idx + 1]
+                    break
+
+            broadcast_sse({
+                "type": "tts_start", "bot_id": bot.bot_id, "seq": seq,
+                "text": first_sentence[:80],
+            })
+            t_tts_start = time.perf_counter()
+            try:
+                tts_resp = requests.post(
+                    f"{config['tts_url']}/synthesize",
+                    json={"text": first_sentence},
+                    timeout=30
+                )
+                tts_resp.raise_for_status()
+                tts_latency = time.perf_counter() - t_tts_start
+                t_turn_end = time.perf_counter()  # Stack ends here — first sentence is audible
+                broadcast_sse({
+                    "type": "tts_done", "bot_id": bot.bot_id, "seq": seq,
+                    "latency_ms": round(tts_latency * 1000),
+                    "audio_bytes": len(tts_resp.content),
+                })
+
+                # Check for second sentence — background load only, not counted in stack
+                remaining_text = content_text.strip()[len(first_sentence):].strip()
+                if remaining_text:
+                    second_sentence = remaining_text
+                    for end_char in '.!?':
+                        idx2 = second_sentence.find(end_char)
+                        if idx2 != -1:
+                            second_sentence = second_sentence[:idx2 + 1]
+                            break
+
+                    pause = random.uniform(2.0, 3.0)
+                    time.sleep(pause)
+
+                    broadcast_sse({
+                        "type": "tts_start", "bot_id": bot.bot_id, "seq": seq,
+                        "text": f"(2nd) {second_sentence[:60]}",
+                    })
+                    t_tts2_start = time.perf_counter()
+                    try:
+                        tts_resp2 = requests.post(
+                            f"{config['tts_url']}/synthesize",
+                            json={"text": second_sentence},
+                            timeout=30
+                        )
+                        tts_resp2.raise_for_status()
+                        tts2_latency = time.perf_counter() - t_tts2_start
+                        # Don't add to tts_latency — only first sentence matters for stack timing
+                        broadcast_sse({
+                            "type": "tts_done", "bot_id": bot.bot_id, "seq": seq,
+                            "latency_ms": round(tts2_latency * 1000),
+                            "audio_bytes": len(tts_resp2.content),
+                        })
+                    except Exception:
+                        pass
+            except Exception as e:
+                tts_latency = time.perf_counter() - t_tts_start
+                t_turn_end = time.perf_counter()
+                broadcast_sse({
+                    "type": "tts_done", "bot_id": bot.bot_id, "seq": seq,
+                    "latency_ms": round(tts_latency * 1000),
+                    "error": str(e),
+                })
+
+        # t_turn_end already set after first TTS completes (or falls through here if no TTS)
+        if tts_latency is None:
+            t_turn_end = time.perf_counter()
+
         # ── Compute metrics ──
         ttft = (t_first_token - t_start) if t_first_token else None
         ttfp = (t_first_punct - t_start) if t_first_punct else None
-        total_dur = t_end - t_start
+        llm_dur = t_end - t_start
         gen_dur = (t_end - t_first_token) if t_first_token else None
+        total_stack = t_turn_end - t_turn_start
 
         prompt_tokens = 0
         completion_tokens = 0
@@ -269,13 +396,16 @@ def bot_worker(bot):
             "timestamp": timestamp_iso,
             "ttft_s": round(ttft, 4) if ttft is not None else None,
             "ttfp_s": round(ttfp, 4) if ttfp is not None else None,
-            "total_duration_s": round(total_dur, 4),
+            "total_duration_s": round(llm_dur, 4),
             "generation_duration_s": round(gen_dur, 4) if gen_dur is not None else None,
             "conv_size_tokens": prompt_tokens,
             "completion_tokens": completion_tokens,
             "total_tokens": total_tokens,
             "tokens_per_second": round(tps, 2),
             "queue_wait_s": round(queue_wait, 4),
+            "asr_latency_s": round(asr_latency, 4) if asr_latency is not None else None,
+            "tts_latency_s": round(tts_latency, 4) if tts_latency is not None else None,
+            "total_stack_s": round(total_stack, 4),
         }
 
         with bot.lock:
@@ -283,14 +413,19 @@ def bot_worker(bot):
 
         bot.messages.append({"role": "assistant", "content": content_text})
 
-        # Build stats line
+        # Build stats line (plain text fallback)
         parts = []
+        if asr_latency is not None:
+            parts.append(f"ASR: {asr_latency*1000:.0f}ms")
         if ttft is not None:
             parts.append(f"TTFT: {ttft:.2f}s")
         if ttfp is not None:
             parts.append(f"TTFP: {ttfp:.2f}s")
         if tps > 0:
             parts.append(f"{tps:.1f} tok/s")
+        if tts_latency is not None:
+            parts.append(f"TTS: {tts_latency*1000:.0f}ms")
+        parts.append(f"Stack: {total_stack:.2f}s")
         parts.append(f"Conv:{prompt_tokens} C:{completion_tokens}")
 
         broadcast_sse({
@@ -338,7 +473,8 @@ def update_config():
     for k in ("api_url", "model", "system_prompt", "temperature",
               "max_tokens", "enable_thinking", "num_bots",
               "rag_enabled", "rag_tokens_min", "rag_tokens_max",
-              "sys_padding_enabled", "sys_padding_min", "sys_padding_max"):
+              "sys_padding_enabled", "sys_padding_min", "sys_padding_max",
+              "asr_enabled", "asr_url", "tts_enabled", "tts_url"):
         if k in body:
             config[k] = body[k]
     if config["num_bots"] != old_num:
@@ -644,6 +780,9 @@ def export_metrics():
     all_ttft = []
     all_ttfp = []
     all_tps = []
+    all_asr = []
+    all_tts = []
+    all_stack = []
     all_conv_sizes = []
     total_completion = 0
 
@@ -658,6 +797,12 @@ def export_metrics():
                 all_ttfp.append(rec["ttfp_s"])
             if rec["tokens_per_second"] > 0:
                 all_tps.append(rec["tokens_per_second"])
+            if rec.get("asr_latency_s") is not None:
+                all_asr.append(rec["asr_latency_s"])
+            if rec.get("tts_latency_s") is not None:
+                all_tts.append(rec["tts_latency_s"])
+            if rec.get("total_stack_s") is not None:
+                all_stack.append(rec["total_stack_s"])
             all_conv_sizes.append(rec["conv_size_tokens"])
             total_completion += rec["completion_tokens"]
 
@@ -680,6 +825,9 @@ def export_metrics():
     summary.update(summarize(all_ttft, "ttft"))
     summary.update(summarize(all_ttfp, "ttfp"))
     summary.update(summarize(all_tps, "tps"))
+    summary.update(summarize(all_asr, "asr"))
+    summary.update(summarize(all_tts, "tts"))
+    summary.update(summarize(all_stack, "stack"))
     summary["max_conv_size_tokens"] = max(all_conv_sizes) if all_conv_sizes else 0
     summary["total_completion_tokens"] = total_completion
     result["summary"] = summary
@@ -831,7 +979,7 @@ body{font-family:-apple-system,BlinkMacSystemFont,'Segoe UI',sans-serif;backgrou
     </div>
     <div>
       <label>Model</label>
-      <input type="text" id="cfgModel" value="cyankiwi/Qwen3.5-27B-AWQ-4bit">
+      <input type="text" id="cfgModel" value="">
     </div>
 
     <div class="section-lbl">System Prompt</div>
@@ -889,6 +1037,24 @@ body{font-family:-apple-system,BlinkMacSystemFont,'Segoe UI',sans-serif;backgrou
       <label>Max Tokens: <span id="sysPadMaxVal">2000</span></label>
       <input type="range" id="cfgSysPadMax" min="100" max="8000" step="100" value="2000"
              oninput="document.getElementById('sysPadMaxVal').textContent=this.value;if(parseInt(this.value)<parseInt(document.getElementById('cfgSysPadMin').value)){document.getElementById('cfgSysPadMin').value=this.value;document.getElementById('sysPadMinVal').textContent=this.value}">
+    </div>
+
+    <div class="section-lbl">Full Stack (ASR + TTS)</div>
+    <div class="toggle-row">
+      <label>ASR (Transcribe)</label>
+      <label class="toggle"><input type="checkbox" id="cfgAsr" checked><span class="sl"></span></label>
+    </div>
+    <div>
+      <label>ASR URL</label>
+      <input type="text" id="cfgAsrUrl" value="http://localhost:8008/transcribe">
+    </div>
+    <div class="toggle-row">
+      <label>TTS (ZipVoice)</label>
+      <label class="toggle"><input type="checkbox" id="cfgTts" checked><span class="sl"></span></label>
+    </div>
+    <div>
+      <label>TTS URL</label>
+      <input type="text" id="cfgTtsUrl" value="http://127.0.0.1:8007">
     </div>
 
     <div class="section-lbl">Stagger</div>
@@ -980,7 +1146,7 @@ body{font-family:-apple-system,BlinkMacSystemFont,'Segoe UI',sans-serif;backgrou
     <div id="stats-table-wrap">
       <table id="stats-table">
         <thead><tr>
-          <th>Bot</th><th>Seq</th><th>TTFT</th><th>TTFP</th><th>Tok/s</th>
+          <th>Bot</th><th>Seq</th><th>ASR</th><th>TTFT</th><th>TTFP</th><th>Tok/s</th><th>TTS</th><th>Stack</th>
           <th>Conv Size</th><th>Completion</th>
           <th>Duration</th><th>Time</th>
         </tr></thead>
@@ -999,7 +1165,10 @@ body{font-family:-apple-system,BlinkMacSystemFont,'Segoe UI',sans-serif;backgrou
       <option value="ttft_s">TTFT</option>
       <option value="ttfp_s">TTFP</option>
       <option value="tokens_per_second">Tok/s</option>
-      <option value="total_duration_s">Duration</option>
+      <option value="asr_latency_s">ASR Latency</option>
+      <option value="tts_latency_s">TTS Latency</option>
+      <option value="total_stack_s">Total Stack</option>
+      <option value="total_duration_s">LLM Duration</option>
       <option value="conv_size_tokens">Conv Size</option>
     </select>
   </div>
@@ -1132,7 +1301,52 @@ function handleSSE(evt) {
   const container = document.getElementById('msgs_' + bid);
   if (!container) return;
 
-  if (evt.type === 'user_echo') {
+  if (evt.type === 'asr_start') {
+    const d = document.createElement('div');
+    d.className = 'msg user';
+    d.style.opacity = '0.5';
+    d.style.borderLeft = '3px solid #06b6d4';
+    d.id = `asr_${bid}_${evt.seq}`;
+    d.innerHTML = '<div class="content" style="color:#06b6d4;font-size:11px">Transcribing ' + escHtml(evt.file) + '...</div>';
+    container.appendChild(d);
+    container.scrollTop = container.scrollHeight;
+  }
+
+  else if (evt.type === 'asr_done') {
+    const el = document.getElementById(`asr_${bid}_${evt.seq}`);
+    if (el) {
+      el.style.opacity = '1';
+      el.innerHTML = '<div class="content" style="font-size:11px"><span style="color:#06b6d4">ASR ' + evt.latency_ms + 'ms</span> &mdash; ' + escHtml(evt.transcript) + '</div>';
+    }
+  }
+
+  else if (evt.type === 'tts_start') {
+    // Show TTS activity inline after the assistant message
+    const respEl = document.getElementById(`resp_${bid}_${evt.seq}`);
+    if (respEl) {
+      let ttsEl = document.getElementById(`tts_${bid}_${evt.seq}`);
+      if (!ttsEl) {
+        ttsEl = document.createElement('div');
+        ttsEl.id = `tts_${bid}_${evt.seq}`;
+        ttsEl.style.cssText = 'font-size:10px;color:#a855f7;margin-top:4px';
+        respEl.appendChild(ttsEl);
+      }
+      ttsEl.textContent = 'Generating TTS: ' + evt.text + '...';
+    }
+  }
+
+  else if (evt.type === 'tts_done') {
+    const ttsEl = document.getElementById(`tts_${bid}_${evt.seq}`);
+    if (ttsEl) {
+      const prev = ttsEl.textContent;
+      ttsEl.innerHTML = (prev.includes('TTS:') ? ttsEl.innerHTML + ' | ' : '') +
+        '<span style="color:#a855f7">TTS ' + evt.latency_ms + 'ms</span>' +
+        (evt.audio_bytes ? ' (' + (evt.audio_bytes/1024).toFixed(0) + 'KB)' : '') +
+        (evt.error ? ' <span style="color:#ef4444">' + escHtml(evt.error) + '</span>' : '');
+    }
+  }
+
+  else if (evt.type === 'user_echo') {
     // User message bubble
     const d = document.createElement('div');
     d.className = 'msg user';
@@ -1190,7 +1404,39 @@ function handleSSE(evt) {
       sd.contentEl.innerHTML = renderMd(sd.contentText || '*(empty)*');
       if (!sd.thinkText) sd.thinkingEl.style.display = 'none';
       else sd.thinkingContent.innerHTML = renderMd(sd.thinkText);
-      sd.statsEl.textContent = evt.stats_text;
+      // Color-coded stats line
+      const d = evt.data;
+      let statsHtml = '';
+      if (d.asr_latency_s != null) {
+        const ms = d.asr_latency_s * 1000;
+        const c = ms < 200 ? '#22c55e' : ms < 400 ? '#eab308' : '#ef4444';
+        statsHtml += `<span style="color:${c}">ASR: ${ms.toFixed(0)}ms</span> | `;
+      }
+      if (d.ttft_s != null) {
+        const ms = d.ttft_s * 1000;
+        const c = ms < 300 ? '#22c55e' : ms < 600 ? '#eab308' : ms < 1000 ? '#f97316' : '#ef4444';
+        statsHtml += `<span style="color:${c}">TTFT: ${d.ttft_s.toFixed(2)}s</span> | `;
+      }
+      if (d.ttfp_s != null) {
+        const ms = d.ttfp_s * 1000;
+        const c = ms < 500 ? '#22c55e' : ms < 800 ? '#eab308' : '#ef4444';
+        statsHtml += `<span style="color:${c}">TTFP: ${d.ttfp_s.toFixed(2)}s</span> | `;
+      }
+      if (d.tokens_per_second > 0) {
+        const c = d.tokens_per_second > 40 ? '#22c55e' : d.tokens_per_second > 25 ? '#eab308' : '#ef4444';
+        statsHtml += `<span style="color:${c}">${d.tokens_per_second.toFixed(1)} tok/s</span> | `;
+      }
+      if (d.tts_latency_s != null) {
+        const ms = d.tts_latency_s * 1000;
+        const c = ms < 400 ? '#22c55e' : ms < 800 ? '#eab308' : '#ef4444';
+        statsHtml += `<span style="color:${c}">TTS: ${ms.toFixed(0)}ms</span> | `;
+      }
+      if (d.total_stack_s != null) {
+        const c = d.total_stack_s < 2 ? '#22c55e' : d.total_stack_s < 4 ? '#eab308' : '#ef4444';
+        statsHtml += `<span style="color:${c}">Stack: ${d.total_stack_s.toFixed(2)}s</span> | `;
+      }
+      statsHtml += `Conv:${d.conv_size_tokens} C:${d.completion_tokens}`;
+      sd.statsEl.innerHTML = statsHtml;
       // Color-code the completed message by TTFT
       const msgEl = document.getElementById(`resp_${bid}_${evt.seq}`);
       if (msgEl) {
@@ -1237,6 +1483,10 @@ async function applyConfig() {
     sys_padding_enabled: document.getElementById('cfgSysPad').checked,
     sys_padding_min: parseInt(document.getElementById('cfgSysPadMin').value),
     sys_padding_max: parseInt(document.getElementById('cfgSysPadMax').value),
+    asr_enabled: document.getElementById('cfgAsr').checked,
+    asr_url: document.getElementById('cfgAsrUrl').value,
+    tts_enabled: document.getElementById('cfgTts').checked,
+    tts_url: document.getElementById('cfgTtsUrl').value,
   };
   const r = await fetch('/api/config', {method:'POST', headers:{'Content-Type':'application/json'}, body:JSON.stringify(body)});
   const d = await r.json();
@@ -1325,6 +1575,9 @@ function refreshStats() {
   const ttfts = allMetrics.filter(m=>m.ttft_s!==null).map(m=>m.ttft_s);
   const ttfps = allMetrics.filter(m=>m.ttfp_s!==null).map(m=>m.ttfp_s);
   const tpss = allMetrics.filter(m=>m.tokens_per_second>0).map(m=>m.tokens_per_second);
+  const asrs = allMetrics.filter(m=>m.asr_latency_s!==null&&m.asr_latency_s!==undefined).map(m=>m.asr_latency_s);
+  const ttss = allMetrics.filter(m=>m.tts_latency_s!==null&&m.tts_latency_s!==undefined).map(m=>m.tts_latency_s);
+  const stacks = allMetrics.filter(m=>m.total_stack_s!==null&&m.total_stack_s!==undefined).map(m=>m.total_stack_s);
 
   const avg = a => a.length ? (a.reduce((s,v)=>s+v,0)/a.length) : 0;
   const p50 = a => { if(!a.length)return 0; const s=[...a].sort((x,y)=>x-y); return s[Math.floor(s.length/2)]; };
@@ -1338,9 +1591,12 @@ function refreshStats() {
 
   summary.innerHTML = `
     <div class="stat-card"><div class="label">Messages</div><div class="value">${allMetrics.length}</div></div>
+    <div class="stat-card" style="border-color:#06b6d4"><div class="label" style="color:#06b6d4">Avg ASR</div><div class="value" style="color:#06b6d4">${asrs.length ? (avg(asrs)*1000).toFixed(0)+'ms' : '—'}</div><div class="sub">min: ${asrs.length ? (mn(asrs)*1000).toFixed(0)+'ms' : '—'} | max: ${asrs.length ? (mx(asrs)*1000).toFixed(0)+'ms' : '—'}</div></div>
     <div class="stat-card"><div class="label">Avg TTFT</div><div class="value" style="color:${avgTTFTColor}">${avg(ttfts).toFixed(3)}s</div><div class="sub">p50: <span style="color:${p50TTFTColor}">${p50(ttfts).toFixed(3)}s</span> | min: <span style="color:${minTTFTColor}">${mn(ttfts).toFixed(3)}s</span> | max: <span style="color:${maxTTFTColor}">${mx(ttfts).toFixed(3)}s</span></div></div>
     <div class="stat-card"><div class="label">Avg TTFP</div><div class="value">${avg(ttfps).toFixed(3)}s</div><div class="sub">p50: ${p50(ttfps).toFixed(3)}s</div></div>
     <div class="stat-card"><div class="label">Avg Tok/s</div><div class="value">${avg(tpss).toFixed(1)}</div><div class="sub">min: ${mn(tpss).toFixed(1)} | max: ${mx(tpss).toFixed(1)}</div></div>
+    <div class="stat-card" style="border-color:#a855f7"><div class="label" style="color:#a855f7">Avg TTS</div><div class="value" style="color:#a855f7">${ttss.length ? (avg(ttss)*1000).toFixed(0)+'ms' : '—'}</div><div class="sub">min: ${ttss.length ? (mn(ttss)*1000).toFixed(0)+'ms' : '—'} | max: ${ttss.length ? (mx(ttss)*1000).toFixed(0)+'ms' : '—'}</div></div>
+    <div class="stat-card" style="border-color:#f59e0b"><div class="label" style="color:#f59e0b">Avg Stack</div><div class="value" style="color:#f59e0b">${stacks.length ? avg(stacks).toFixed(2)+'s' : '—'}</div><div class="sub">min: ${stacks.length ? mn(stacks).toFixed(2)+'s' : '—'} | max: ${stacks.length ? mx(stacks).toFixed(2)+'s' : '—'}</div></div>
     <div class="stat-card"><div class="label">Max Conv Size</div><div class="value">${allMetrics.length ? Math.max(...allMetrics.map(m=>m.conv_size_tokens)).toLocaleString() : '0'}</div></div>
     <div class="stat-card"><div class="label">Total Compl. Tok</div><div class="value">${allMetrics.reduce((s,m)=>s+m.completion_tokens,0).toLocaleString()}</div></div>
   `;
@@ -1356,9 +1612,12 @@ function refreshStats() {
     tr.innerHTML = `
       <td><span class="dot" style="background:${color}"></span>${m.bot_id}</td>
       <td>${m.message_seq}</td>
+      <td style="color:#06b6d4">${m.asr_latency_s != null ? (m.asr_latency_s*1000).toFixed(0)+'ms' : '—'}</td>
       <td class="${ttftCls}">${m.ttft_s !== null ? m.ttft_s.toFixed(3)+'s' : '—'}</td>
       <td class="${ttftCls}">${m.ttfp_s !== null ? m.ttfp_s.toFixed(3)+'s' : '—'}</td>
       <td>${m.tokens_per_second > 0 ? m.tokens_per_second.toFixed(1) : '—'}</td>
+      <td style="color:#a855f7">${m.tts_latency_s != null ? (m.tts_latency_s*1000).toFixed(0)+'ms' : '—'}</td>
+      <td style="color:#f59e0b">${m.total_stack_s != null ? m.total_stack_s.toFixed(2)+'s' : '—'}</td>
       <td>${m.conv_size_tokens}</td>
       <td>${m.completion_tokens}</td>
       <td>${m.total_duration_s.toFixed(2)}s</td>
@@ -1562,7 +1821,7 @@ function drawFullChart() {
     return;
   }
 
-  const isTimingMetric = (metric === 'ttft_s' || metric === 'ttfp_s');
+  const isTimingMetric = ['ttft_s','ttfp_s','asr_latency_s','tts_latency_s','total_stack_s','total_duration_s'].includes(metric);
   const allVals = validData.map(d => isTimingMetric ? d[metric] * 1000 : d[metric]);
   // X axis: elapsed minutes from first data point
   const chartT0 = new Date(validData[0].timestamp).getTime();
@@ -1822,7 +2081,7 @@ function drawFullChart() {
     if (closest && closestDist < 20) {
       const d = closest.data;
       const metric = canvas._chartMetric;
-      const metricLabels = {ttft_s:'TTFT',ttfp_s:'TTFP',tokens_per_second:'Tok/s',total_duration_s:'Duration',conv_size_tokens:'Conv Size'};
+      const metricLabels = {ttft_s:'TTFT',ttfp_s:'TTFP',tokens_per_second:'Tok/s',asr_latency_s:'ASR',tts_latency_s:'TTS',total_stack_s:'Stack',total_duration_s:'LLM Duration',conv_size_tokens:'Conv Size'};
       const isTime = (metric === 'ttft_s' || metric === 'ttfp_s');
       const valFmt = isTime ? Math.round(closest.val) + ' ms' : (closest.val < 10 ? closest.val.toFixed(2) : closest.val.toFixed(0));
       tooltip.innerHTML = `<span style="color:${closest.color};font-weight:700">${closest.bid}</span> &middot; Seq ${d.message_seq}<br>`
