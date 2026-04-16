@@ -930,10 +930,11 @@ body{font-family:-apple-system,BlinkMacSystemFont,'Segoe UI',sans-serif;backgrou
 #stats-table tr:hover td{background:#0d0d0d;color:#ccc}
 .dot{display:inline-block;width:8px;height:8px;border-radius:50%;margin-right:6px}
 
-/* ── Timeline Chart ── */
-#chart-area{position:relative;height:200px;background:#0d0d0d;border:1px solid #1a1a1a;border-radius:8px;overflow:hidden}
-#chart-area canvas{width:100%;height:100%}
-#chart-tooltip{position:absolute;pointer-events:none;background:#1a1a1a;border:1px solid #333;border-radius:6px;padding:8px 12px;font-size:11px;color:#ccc;line-height:1.6;display:none;z-index:10;white-space:nowrap}
+/* ── Timeline Charts ── */
+.timeline-chart{position:relative;height:180px;background:#0d0d0d;border:1px solid #1a1a1a;border-radius:8px;overflow:hidden;margin-bottom:6px}
+.timeline-chart canvas{width:100%;height:100%}
+.chart-tooltip-el{position:absolute;pointer-events:none;background:#1a1a1a;border:1px solid #333;border-radius:6px;padding:8px 12px;font-size:11px;color:#ccc;line-height:1.6;display:none;z-index:10;white-space:nowrap}
+.full-chart-panel{background:#0a0a0a;border:1px solid #1a1a1a;border-radius:6px}
 
 .export-row{display:flex;gap:8px;justify-content:flex-end}
 
@@ -1140,8 +1141,10 @@ body{font-family:-apple-system,BlinkMacSystemFont,'Segoe UI',sans-serif;backgrou
       <button class="sidebar-btn" onclick="exportJSON()" style="width:auto;padding:8px 20px">Export JSON</button>
     </div>
     <div id="stats-summary"></div>
-    <div class="section-lbl" style="margin-top:8px">TTFT Timeline</div>
-    <div id="chart-area"><canvas id="timeline-canvas"></canvas></div>
+    <div class="section-lbl" style="margin-top:8px">Latency Timelines</div>
+    <div class="timeline-chart"><canvas id="asr-timeline-canvas"></canvas></div>
+    <div class="timeline-chart"><canvas id="llm-timeline-canvas"></canvas></div>
+    <div class="timeline-chart"><canvas id="tts-timeline-canvas"></canvas></div>
     <div class="section-lbl" style="margin-top:8px">Message Log</div>
     <div id="stats-table-wrap">
       <table id="stats-table">
@@ -1158,23 +1161,28 @@ body{font-family:-apple-system,BlinkMacSystemFont,'Segoe UI',sans-serif;backgrou
 
 <!-- ── Chart Tab ── -->
 <div class="panel" id="chart-tab" style="flex-direction:column">
-  <div style="padding:10px 16px;display:flex;gap:12px;align-items:center;background:#0d0d0d;border-bottom:1px solid #1a1a1a;flex-shrink:0">
+  <div style="padding:8px 16px;display:flex;gap:12px;align-items:center;background:#0d0d0d;border-bottom:1px solid #1a1a1a;flex-shrink:0">
     <span style="font-size:12px;color:#666">Scroll to zoom, drag to pan</span>
     <button class="sidebar-btn" onclick="chartResetZoom()" style="width:auto;padding:5px 14px">Reset Zoom</button>
-    <select id="chartMetric" style="background:#141414;border:1px solid #222;color:#d4d4d4;padding:5px 8px;border-radius:6px;font-size:12px" onchange="drawFullChart()">
-      <option value="ttft_s">TTFT</option>
-      <option value="ttfp_s">TTFP</option>
-      <option value="tokens_per_second">Tok/s</option>
-      <option value="asr_latency_s">ASR Latency</option>
-      <option value="tts_latency_s">TTS Latency</option>
-      <option value="total_stack_s">Total Stack</option>
-      <option value="total_duration_s">LLM Duration</option>
-      <option value="conv_size_tokens">Conv Size</option>
+    <span style="font-size:12px;color:#666;margin-left:12px">LLM metric:</span>
+    <select id="llmMetricSelect" style="background:#141414;border:1px solid #222;color:#d4d4d4;padding:5px 8px;border-radius:6px;font-size:12px" onchange="drawFullChart()">
+      <option value="ttft_s">Time to First Token</option>
+      <option value="ttfp_s">Time to First Punctuation</option>
     </select>
   </div>
-  <div id="full-chart-area" style="flex:1;position:relative;overflow:hidden">
-    <canvas id="full-chart-canvas" style="width:100%;height:100%"></canvas>
-    <div id="chart-tooltip"></div>
+  <div style="flex:1;display:flex;flex-direction:column;gap:4px;padding:4px;overflow:hidden">
+    <div class="full-chart-panel" style="flex:1;position:relative;overflow:hidden">
+      <canvas id="full-chart-asr" style="width:100%;height:100%"></canvas>
+      <div class="chart-tooltip-el"></div>
+    </div>
+    <div class="full-chart-panel" style="flex:1;position:relative;overflow:hidden">
+      <canvas id="full-chart-llm" style="width:100%;height:100%"></canvas>
+      <div class="chart-tooltip-el"></div>
+    </div>
+    <div class="full-chart-panel" style="flex:1;position:relative;overflow:hidden">
+      <canvas id="full-chart-tts" style="width:100%;height:100%"></canvas>
+      <div class="chart-tooltip-el"></div>
+    </div>
   </div>
 </div>
 
@@ -1630,7 +1638,14 @@ function refreshStats() {
 }
 
 function drawTimeline(data) {
-  const canvas = document.getElementById('timeline-canvas');
+  drawTimelineChart('asr-timeline-canvas', 'ASR', '#06b6d4', data, 'asr_latency_s');
+  drawTimelineChart('llm-timeline-canvas', 'LLM (TTFT)', '#3b82f6', data, 'ttft_s');
+  drawTimelineChart('tts-timeline-canvas', 'TTS', '#a855f7', data, 'tts_latency_s');
+}
+
+function drawTimelineChart(canvasId, title, titleColor, data, metricKey) {
+  const canvas = document.getElementById(canvasId);
+  if (!canvas) return;
   const rect = canvas.parentElement.getBoundingClientRect();
   canvas.width = rect.width * 2;
   canvas.height = rect.height * 2;
@@ -1639,23 +1654,28 @@ function drawTimeline(data) {
   const W = rect.width, H = rect.height;
   ctx.clearRect(0, 0, W, H);
 
-  const ttftData = data.filter(d => d.ttft_s !== null);
-  if (ttftData.length < 2) {
+  // Big title
+  ctx.fillStyle = titleColor;
+  ctx.font = 'bold 16px sans-serif';
+  ctx.textAlign = 'left';
+  ctx.fillText(title, 12, 20);
+
+  const filtered = data.filter(d => d[metricKey] !== null && d[metricKey] !== undefined);
+  if (filtered.length < 2) {
     ctx.fillStyle = '#333';
-    ctx.font = '13px sans-serif';
+    ctx.font = '12px sans-serif';
     ctx.textAlign = 'center';
-    ctx.fillText('Need 2+ data points for chart', W/2, H/2);
+    ctx.fillText('Need 2+ data points', W/2, H/2);
     return;
   }
 
-  const maxTTFT_ms = Math.min(1500, Math.max(...ttftData.map(d => d.ttft_s * 1000)) * 1.15);
-  const pad = {t:20, r:20, b:30, l:58};
+  const maxVal_ms = Math.min(1500, Math.max(...filtered.map(d => d[metricKey] * 1000)) * 1.15);
+  const pad = {t:30, r:20, b:24, l:58};
   const cw = W - pad.l - pad.r;
   const ch = H - pad.t - pad.b;
 
-  // Compute elapsed minutes from first data point
-  const t0 = new Date(ttftData[0].timestamp).getTime();
-  const tMax = new Date(ttftData[ttftData.length - 1].timestamp).getTime();
+  const t0 = new Date(filtered[0].timestamp).getTime();
+  const tMax = new Date(filtered[filtered.length - 1].timestamp).getTime();
   const totalMinutes = (tMax - t0) / 60000;
 
   // Axes
@@ -1667,12 +1687,12 @@ function drawTimeline(data) {
   ctx.lineTo(pad.l + cw, pad.t + ch);
   ctx.stroke();
 
-  // Y labels (ms, large numbers)
+  // Y labels
   ctx.fillStyle = '#999';
-  ctx.font = 'bold 11px sans-serif';
+  ctx.font = 'bold 10px sans-serif';
   ctx.textAlign = 'right';
   for (let i = 0; i <= 4; i++) {
-    const v = (maxTTFT_ms * i / 4);
+    const v = (maxVal_ms * i / 4);
     const y = pad.t + ch - (ch * i / 4);
     ctx.fillText(Math.round(v) + ' ms', pad.l - 6, y + 4);
     if (i > 0) {
@@ -1684,11 +1704,11 @@ function drawTimeline(data) {
     }
   }
 
-  // X labels (time in minutes)
+  // X labels
   ctx.fillStyle = '#999';
-  ctx.font = '10px sans-serif';
+  ctx.font = '9px sans-serif';
   ctx.textAlign = 'center';
-  const xTickCount = Math.min(6, ttftData.length);
+  const xTickCount = Math.min(6, filtered.length);
   for (let i = 0; i <= xTickCount; i++) {
     const frac = i / xTickCount;
     const x = pad.l + frac * cw;
@@ -1696,39 +1716,28 @@ function drawTimeline(data) {
     ctx.fillText(mins.toFixed(1) + 'm', x, H - 4);
   }
 
-  // Threshold lines
-  const th = getTTFTThresholds();
-  const thLines = [
-    {ms: th.green, color: '#22c55e', label: 'Green'},
-    {ms: th.yellow, color: '#eab308', label: 'Yellow'},
-    {ms: th.orange, color: '#f97316', label: 'Orange'},
-  ];
-  for (const tl of thLines) {
-    const val_ms = tl.ms;
-    if (val_ms <= maxTTFT_ms) {
-      const y = pad.t + ch - (val_ms / maxTTFT_ms) * ch;
-      ctx.strokeStyle = tl.color;
-      ctx.globalAlpha = 0.25;
-      ctx.setLineDash([4,4]);
-      ctx.beginPath();
-      ctx.moveTo(pad.l, y);
-      ctx.lineTo(pad.l + cw, y);
-      ctx.stroke();
-      ctx.setLineDash([]);
-      ctx.globalAlpha = 1;
+  // Threshold lines (for LLM/TTFT)
+  if (metricKey === 'ttft_s') {
+    const th = getTTFTThresholds();
+    for (const tl of [{ms: th.green, color: '#22c55e'}, {ms: th.yellow, color: '#eab308'}, {ms: th.orange, color: '#f97316'}]) {
+      if (tl.ms <= maxVal_ms) {
+        const y = pad.t + ch - (tl.ms / maxVal_ms) * ch;
+        ctx.strokeStyle = tl.color;
+        ctx.globalAlpha = 0.25;
+        ctx.setLineDash([4,4]);
+        ctx.beginPath(); ctx.moveTo(pad.l, y); ctx.lineTo(pad.l + cw, y); ctx.stroke();
+        ctx.setLineDash([]);
+        ctx.globalAlpha = 1;
+      }
     }
   }
 
   // Group by bot
   const byBot = {};
-  for (const d of ttftData) {
+  for (const d of filtered) {
     if (!byBot[d.bot_id]) byBot[d.bot_id] = [];
     byBot[d.bot_id].push(d);
   }
-
-  // Global x index
-  let xi = 0;
-  const totalPts = ttftData.length;
 
   // Draw per-bot lines + dots
   for (const [bid, pts] of Object.entries(byBot)) {
@@ -1740,67 +1749,75 @@ function drawTimeline(data) {
     ctx.lineJoin = 'round';
     ctx.lineCap = 'round';
 
-    const mapped = pts.map((p, i) => {
+    const mapped = pts.map(p => {
       const elapsed = tMax > t0 ? (new Date(p.timestamp).getTime() - t0) / (tMax - t0) : 0.5;
       return {
         x: pad.l + elapsed * cw,
-        y: pad.t + ch - (p.ttft_s * 1000 / maxTTFT_ms) * ch,
-        ttft: p.ttft_s,
+        y: pad.t + ch - (p[metricKey] * 1000 / maxVal_ms) * ch,
+        val: p[metricKey],
       };
     });
 
-    // Line
     ctx.beginPath();
     mapped.forEach((p, i) => i === 0 ? ctx.moveTo(p.x, p.y) : ctx.lineTo(p.x, p.y));
     ctx.stroke();
 
-    // Dots — color by TTFT threshold
     for (const p of mapped) {
-      const dc = ttftDotColor(p.ttft);
+      const dc = metricKey === 'ttft_s' ? ttftDotColor(p.val) : color;
       ctx.fillStyle = dc;
       ctx.globalAlpha = 0.2;
-      ctx.beginPath();
-      ctx.arc(p.x, p.y, 7, 0, Math.PI * 2);
-      ctx.fill();
+      ctx.beginPath(); ctx.arc(p.x, p.y, 6, 0, Math.PI * 2); ctx.fill();
       ctx.globalAlpha = 1;
       ctx.fillStyle = dc;
-      ctx.beginPath();
-      ctx.arc(p.x, p.y, 4, 0, Math.PI * 2);
-      ctx.fill();
+      ctx.beginPath(); ctx.arc(p.x, p.y, 3.5, 0, Math.PI * 2); ctx.fill();
     }
     ctx.globalAlpha = 1;
   }
 
   // Legend
-  ctx.font = '10px sans-serif';
-  let lx = pad.l + 8;
+  ctx.font = '9px sans-serif';
+  let lx = pad.l + 70;
   for (const bid of Object.keys(byBot)) {
     const color = botState[bid]?.color || '#888';
     ctx.fillStyle = color;
-    ctx.fillRect(lx, pad.t + 4, 10, 10);
+    ctx.fillRect(lx, 12, 8, 8);
     ctx.fillStyle = '#666';
     ctx.textAlign = 'left';
-    ctx.fillText(bid, lx + 14, pad.t + 13);
-    lx += ctx.measureText(bid).width + 30;
+    ctx.fillText(bid, lx + 11, 20);
+    lx += ctx.measureText(bid).width + 24;
   }
 }
 
-// ── Full Chart (zoomable/pannable) ──
-let chartZoom = {xMin: 0, xMax: 1, yMin: 0, yMax: 1};  // normalized 0-1
+// ── Full Charts (3 panels: ASR, LLM, TTS) ──
+let chartZoom = {xMin: 0, xMax: 1};  // shared X zoom across all 3 charts
+let chartYZooms = {asr: {yMin:0,yMax:1}, llm: {yMin:0,yMax:1}, tts: {yMin:0,yMax:1}};
 let chartDragging = false;
 let chartDragStart = {x:0, y:0};
 let chartDragZoomStart = null;
+let chartDragYZoomStart = null;
+let chartDragKey = null;
 
 function chartResetZoom() {
-  chartZoom = {xMin: 0, xMax: 1, yMin: 0, yMax: 1};
+  chartZoom = {xMin: 0, xMax: 1};
+  chartYZooms = {asr: {yMin:0,yMax:1}, llm: {yMin:0,yMax:1}, tts: {yMin:0,yMax:1}};
   drawFullChart();
 }
 
+const FULL_CHART_CONFIGS = [
+  {canvasId: 'full-chart-asr', key: 'asr', title: 'ASR', titleColor: '#06b6d4', getMetric: () => 'asr_latency_s'},
+  {canvasId: 'full-chart-llm', key: 'llm', title: 'LLM', titleColor: '#3b82f6', getMetric: () => document.getElementById('llmMetricSelect')?.value || 'ttft_s'},
+  {canvasId: 'full-chart-tts', key: 'tts', title: 'TTS', titleColor: '#a855f7', getMetric: () => 'tts_latency_s'},
+];
+
 function drawFullChart() {
-  const canvas = document.getElementById('full-chart-canvas');
-  const area = document.getElementById('full-chart-area');
-  if (!area) return;
-  const rect = area.getBoundingClientRect();
+  for (const cfg of FULL_CHART_CONFIGS) drawOneFullChart(cfg);
+}
+
+function drawOneFullChart(cfg) {
+  const canvas = document.getElementById(cfg.canvasId);
+  if (!canvas) return;
+  const panel = canvas.parentElement;
+  const rect = panel.getBoundingClientRect();
   const dpr = window.devicePixelRatio || 1;
   canvas.width = rect.width * dpr;
   canvas.height = rect.height * dpr;
@@ -1809,9 +1826,22 @@ function drawFullChart() {
   const W = rect.width, H = rect.height;
   ctx.clearRect(0, 0, W, H);
 
-  const metric = document.getElementById('chartMetric').value;
+  const metric = cfg.getMetric();
+  const metricLabels = {ttft_s:'TTFT',ttfp_s:'TTFP',asr_latency_s:'ASR Latency',tts_latency_s:'TTS 1st Sentence'};
+  const subtitle = metricLabels[metric] || metric;
   const sorted = [...allMetrics].sort((a,b) => a.timestamp.localeCompare(b.timestamp));
   const validData = sorted.filter(d => d[metric] !== null && d[metric] !== undefined);
+
+  // Big title
+  ctx.fillStyle = cfg.titleColor;
+  ctx.font = 'bold 20px sans-serif';
+  ctx.textAlign = 'left';
+  ctx.fillText(cfg.title, 14, 26);
+  if (cfg.key === 'llm') {
+    ctx.fillStyle = '#666';
+    ctx.font = '13px sans-serif';
+    ctx.fillText('(' + subtitle + ')', 14 + ctx.measureText(cfg.title).width + 8, 26);
+  }
 
   if (validData.length < 1) {
     ctx.fillStyle = '#333';
@@ -1821,300 +1851,240 @@ function drawFullChart() {
     return;
   }
 
-  const isTimingMetric = ['ttft_s','ttfp_s','asr_latency_s','tts_latency_s','total_stack_s','total_duration_s'].includes(metric);
-  const allVals = validData.map(d => isTimingMetric ? d[metric] * 1000 : d[metric]);
-  // X axis: elapsed minutes from first data point
+  const isTimingMetric = true; // all 3 are timing metrics
+  const allVals = validData.map(d => d[metric] * 1000);
   const chartT0 = new Date(validData[0].timestamp).getTime();
-  const chartTMax = new Date(validData[validData.length - 1].timestamp).getTime();
   const elapsedMins = validData.map(d => (new Date(d.timestamp).getTime() - chartT0) / 60000);
   const dataXMin = 0;
   const dataXMax = elapsedMins[elapsedMins.length - 1] || 1;
   const dataYMin = 0;
-  let dataYMax = Math.max(...allVals) * 1.1 || 1;
-  if (isTimingMetric) dataYMax = Math.min(1500, dataYMax);
+  let dataYMax = Math.min(1500, Math.max(...allVals) * 1.15 || 1);
 
-  // Apply zoom
+  const yz = chartYZooms[cfg.key];
   const viewXMin = dataXMin + chartZoom.xMin * (dataXMax - dataXMin);
   const viewXMax = dataXMin + chartZoom.xMax * (dataXMax - dataXMin);
-  const viewYMin = dataYMin + chartZoom.yMin * (dataYMax - dataYMin);
-  const viewYMax = dataYMin + chartZoom.yMax * (dataYMax - dataYMin);
+  const viewYMin = dataYMin + yz.yMin * (dataYMax - dataYMin);
+  const viewYMax = dataYMin + yz.yMax * (dataYMax - dataYMin);
 
-  const pad = {t:30, r:30, b:40, l:72};
+  const pad = {t:36, r:30, b:30, l:68};
   const cw = W - pad.l - pad.r;
   const ch = H - pad.t - pad.b;
 
   function toX(i) { return pad.l + ((i - viewXMin) / (viewXMax - viewXMin)) * cw; }
   function toY(v) { return pad.t + ch - ((v - viewYMin) / (viewYMax - viewYMin)) * ch; }
 
-  // Background
   ctx.fillStyle = '#0a0a0a';
   ctx.fillRect(pad.l, pad.t, cw, ch);
 
   // Grid
-  ctx.strokeStyle = '#1e1e1e';
-  ctx.lineWidth = 1;
-  for (let i = 0; i <= 5; i++) {
-    const v = viewYMin + (viewYMax - viewYMin) * i / 5;
+  ctx.strokeStyle = '#1e1e1e'; ctx.lineWidth = 1;
+  for (let i = 0; i <= 4; i++) {
+    const v = viewYMin + (viewYMax - viewYMin) * i / 4;
     const y = toY(v);
     ctx.beginPath(); ctx.moveTo(pad.l, y); ctx.lineTo(pad.l + cw, y); ctx.stroke();
-    ctx.fillStyle = '#999';
-    ctx.font = 'bold 12px sans-serif';
-    ctx.textAlign = 'right';
-    if (isTimingMetric) {
-      ctx.fillText(Math.round(v) + ' ms', pad.l - 8, y + 4);
-    } else {
-      ctx.fillText(v < 10 ? v.toFixed(2) : v.toFixed(0), pad.l - 8, y + 4);
-    }
+    ctx.fillStyle = '#999'; ctx.font = 'bold 11px sans-serif'; ctx.textAlign = 'right';
+    ctx.fillText(Math.round(v) + ' ms', pad.l - 8, y + 4);
   }
-  // Vertical grid lines (time in minutes)
   const xTicks = Math.min(10, validData.length);
   for (let i = 1; i < xTicks; i++) {
     const xi = viewXMin + (viewXMax - viewXMin) * i / xTicks;
     const x = toX(xi);
     ctx.beginPath(); ctx.moveTo(x, pad.t); ctx.lineTo(x, pad.t + ch); ctx.stroke();
-    ctx.fillStyle = '#999';
-    ctx.font = '10px sans-serif';
-    ctx.textAlign = 'center';
+    ctx.fillStyle = '#999'; ctx.font = '10px sans-serif'; ctx.textAlign = 'center';
     ctx.fillText(xi.toFixed(1) + 'm', x, pad.t + ch + 14);
   }
 
-  // Threshold lines (for TTFT/TTFP metrics)
-  if (isTimingMetric) {
+  // Threshold lines for LLM
+  if (cfg.key === 'llm') {
     const th = getTTFTThresholds();
-    const thLines = [
-      {ms: th.green, color: '#22c55e'},
-      {ms: th.yellow, color: '#eab308'},
-      {ms: th.orange, color: '#f97316'},
-    ];
-    for (const tl of thLines) {
-      const val = tl.ms;
-      if (val >= viewYMin && val <= viewYMax) {
-        const y = toY(val);
-        ctx.strokeStyle = tl.color;
-        ctx.globalAlpha = 0.3;
-        ctx.setLineDash([6,4]);
+    for (const tl of [{ms:th.green,color:'#22c55e'},{ms:th.yellow,color:'#eab308'},{ms:th.orange,color:'#f97316'}]) {
+      if (tl.ms >= viewYMin && tl.ms <= viewYMax) {
+        const y = toY(tl.ms);
+        ctx.strokeStyle = tl.color; ctx.globalAlpha = 0.3; ctx.setLineDash([6,4]);
         ctx.beginPath(); ctx.moveTo(pad.l, y); ctx.lineTo(pad.l + cw, y); ctx.stroke();
-        ctx.setLineDash([]);
-        ctx.globalAlpha = 1;
-        ctx.fillStyle = tl.color;
-        ctx.font = '9px sans-serif';
-        ctx.textAlign = 'left';
+        ctx.setLineDash([]); ctx.globalAlpha = 1;
+        ctx.fillStyle = tl.color; ctx.font = '9px sans-serif'; ctx.textAlign = 'left';
         ctx.fillText(tl.ms + 'ms', pad.l + cw + 4, y + 3);
       }
     }
   }
 
   // Axes
-  ctx.strokeStyle = '#333';
-  ctx.lineWidth = 1;
-  ctx.beginPath();
-  ctx.moveTo(pad.l, pad.t); ctx.lineTo(pad.l, pad.t + ch); ctx.lineTo(pad.l + cw, pad.t + ch);
-  ctx.stroke();
-
-  // X axis label
-  ctx.fillStyle = '#444';
-  ctx.font = '11px sans-serif';
-  ctx.textAlign = 'center';
-  ctx.fillText('Time (minutes)', pad.l + cw/2, H - 6);
+  ctx.strokeStyle = '#333'; ctx.lineWidth = 1;
+  ctx.beginPath(); ctx.moveTo(pad.l, pad.t); ctx.lineTo(pad.l, pad.t + ch); ctx.lineTo(pad.l + cw, pad.t + ch); ctx.stroke();
 
   // Group by bot
   const byBot = {};
   for (let i = 0; i < validData.length; i++) {
     const d = validData[i];
     if (!byBot[d.bot_id]) byBot[d.bot_id] = [];
-    byBot[d.bot_id].push({idx: elapsedMins[i], val: isTimingMetric ? d[metric] * 1000 : d[metric], data: d});
+    byBot[d.bot_id].push({idx: elapsedMins[i], val: d[metric] * 1000, data: d});
   }
 
-  // Collect dot positions for tooltip
   const chartDotsForTooltip = [];
 
-  // Draw per-bot
   for (const [bid, pts] of Object.entries(byBot)) {
     const color = botState[bid]?.color || '#888';
-
-    // Line
-    ctx.strokeStyle = color;
-    ctx.lineWidth = 2.5;
-    ctx.globalAlpha = 0.85;
-    ctx.lineJoin = 'round';
-    ctx.lineCap = 'round';
+    ctx.strokeStyle = color; ctx.lineWidth = 2.5; ctx.globalAlpha = 0.85;
+    ctx.lineJoin = 'round'; ctx.lineCap = 'round';
     ctx.beginPath();
-    pts.forEach((p, i) => {
-      const x = toX(p.idx), y = toY(p.val);
-      i === 0 ? ctx.moveTo(x, y) : ctx.lineTo(x, y);
-    });
-    ctx.stroke();
-    ctx.globalAlpha = 1;
+    pts.forEach((p, i) => { const x = toX(p.idx), y = toY(p.val); i === 0 ? ctx.moveTo(x, y) : ctx.lineTo(x, y); });
+    ctx.stroke(); ctx.globalAlpha = 1;
 
-    // Dots
     for (const p of pts) {
       const x = toX(p.idx), y = toY(p.val);
       if (x < pad.l - 8 || x > pad.l + cw + 8 || y < pad.t - 8 || y > pad.t + ch + 8) continue;
-      const dotColor = isTimingMetric ? ttftDotColor(p.val / 1000) : color;
-      // Outer glow
-      ctx.fillStyle = dotColor;
-      ctx.globalAlpha = 0.25;
-      ctx.beginPath();
-      ctx.arc(x, y, 8, 0, Math.PI * 2);
-      ctx.fill();
-      // Inner dot
-      ctx.globalAlpha = 1;
-      ctx.fillStyle = dotColor;
-      ctx.beginPath();
-      ctx.arc(x, y, 5, 0, Math.PI * 2);
-      ctx.fill();
-      // White center
+      const dotColor = cfg.key === 'llm' ? ttftDotColor(p.val / 1000) : color;
+      ctx.fillStyle = dotColor; ctx.globalAlpha = 0.25;
+      ctx.beginPath(); ctx.arc(x, y, 7, 0, Math.PI * 2); ctx.fill();
+      ctx.globalAlpha = 1; ctx.fillStyle = dotColor;
+      ctx.beginPath(); ctx.arc(x, y, 4.5, 0, Math.PI * 2); ctx.fill();
       ctx.fillStyle = '#000';
-      ctx.beginPath();
-      ctx.arc(x, y, 2, 0, Math.PI * 2);
-      ctx.fill();
-      // Track for tooltip
+      ctx.beginPath(); ctx.arc(x, y, 1.5, 0, Math.PI * 2); ctx.fill();
       chartDotsForTooltip.push({x, y, bid, val: p.val, data: p.data, color});
     }
   }
 
-  // Legend — pill-style background
-  ctx.font = '12px sans-serif';
-  let lx = pad.l + 10;
-  const ly = pad.t + 6;
-  // Background bar
-  const totalLegendW = Object.keys(byBot).reduce((s, bid) => s + ctx.measureText(bid).width + 40, 0);
+  // Legend
+  ctx.font = '11px sans-serif';
+  let lx = pad.l + 10; const ly = pad.t + 6;
+  const totalLegendW = Object.keys(byBot).reduce((s, bid) => s + ctx.measureText(bid).width + 36, 0);
   ctx.fillStyle = 'rgba(0,0,0,0.6)';
-  ctx.beginPath();
-  ctx.roundRect(lx - 6, ly - 2, totalLegendW + 8, 20, 4);
-  ctx.fill();
+  ctx.beginPath(); ctx.roundRect(lx - 6, ly - 2, totalLegendW + 8, 18, 4); ctx.fill();
   for (const bid of Object.keys(byBot)) {
     const color = botState[bid]?.color || '#888';
     ctx.fillStyle = color;
-    ctx.beginPath();
-    ctx.arc(lx + 5, ly + 8, 5, 0, Math.PI * 2);
-    ctx.fill();
-    ctx.fillStyle = '#bbb';
-    ctx.textAlign = 'left';
-    ctx.fillText(bid, lx + 14, ly + 12);
-    lx += ctx.measureText(bid).width + 40;
+    ctx.beginPath(); ctx.arc(lx + 4, ly + 7, 4, 0, Math.PI * 2); ctx.fill();
+    ctx.fillStyle = '#bbb'; ctx.textAlign = 'left'; ctx.fillText(bid, lx + 12, ly + 11);
+    lx += ctx.measureText(bid).width + 36;
   }
 
-  // Store dot positions for tooltip
   canvas._chartDots = chartDotsForTooltip;
+  canvas._chartKey = cfg.key;
   canvas._chartMetric = metric;
-  canvas._chartPad = pad;
-  canvas._chartDims = {cw, ch};
 }
 
-// Chart mouse interactions
+// Chart mouse interactions for all 3 panels
 (function() {
-  const canvas = document.getElementById('full-chart-canvas');
-  const tooltip = document.getElementById('chart-tooltip');
-  if (!canvas) return;
+  const panels = FULL_CHART_CONFIGS.map(cfg => ({
+    canvas: document.getElementById(cfg.canvasId),
+    tooltip: document.getElementById(cfg.canvasId)?.parentElement?.querySelector('.chart-tooltip-el'),
+    key: cfg.key,
+  })).filter(p => p.canvas);
 
-  canvas.addEventListener('wheel', (e) => {
-    e.preventDefault();
-    const zoomFactor = e.deltaY > 0 ? 1.15 : 0.87;
-    const rect = canvas.getBoundingClientRect();
-    const mx = (e.clientX - rect.left) / rect.width;
-    const my = (e.clientY - rect.top) / rect.height;
+  for (const p of panels) {
+    p.canvas.addEventListener('wheel', (e) => {
+      e.preventDefault();
+      const zoomFactor = e.deltaY > 0 ? 1.15 : 0.87;
+      const rect = p.canvas.getBoundingClientRect();
+      const mx = (e.clientX - rect.left) / rect.width;
+      const my = (e.clientY - rect.top) / rect.height;
 
-    const xRange = chartZoom.xMax - chartZoom.xMin;
-    const yRange = chartZoom.yMax - chartZoom.yMin;
-    const newXRange = Math.min(1, xRange * zoomFactor);
-    const newYRange = Math.min(1, yRange * zoomFactor);
+      // Shared X zoom
+      const xRange = chartZoom.xMax - chartZoom.xMin;
+      const newXRange = Math.min(1, xRange * zoomFactor);
+      chartZoom.xMin = Math.max(0, chartZoom.xMin + (xRange - newXRange) * mx);
+      chartZoom.xMax = Math.min(1, chartZoom.xMin + newXRange);
+      chartZoom.xMin = chartZoom.xMax - newXRange;
+      if (chartZoom.xMin < 0) { chartZoom.xMin = 0; chartZoom.xMax = newXRange; }
 
-    chartZoom.xMin = Math.max(0, chartZoom.xMin + (xRange - newXRange) * mx);
-    chartZoom.xMax = Math.min(1, chartZoom.xMin + newXRange);
-    chartZoom.xMin = chartZoom.xMax - newXRange;
-    if (chartZoom.xMin < 0) { chartZoom.xMin = 0; chartZoom.xMax = newXRange; }
+      // Per-chart Y zoom
+      const yz = chartYZooms[p.key];
+      const yRange = yz.yMax - yz.yMin;
+      const newYRange = Math.min(1, yRange * zoomFactor);
+      yz.yMin = Math.max(0, yz.yMin + (yRange - newYRange) * (1 - my));
+      yz.yMax = Math.min(1, yz.yMin + newYRange);
+      yz.yMin = yz.yMax - newYRange;
+      if (yz.yMin < 0) { yz.yMin = 0; yz.yMax = newYRange; }
 
-    chartZoom.yMin = Math.max(0, chartZoom.yMin + (yRange - newYRange) * (1 - my));
-    chartZoom.yMax = Math.min(1, chartZoom.yMin + newYRange);
-    chartZoom.yMin = chartZoom.yMax - newYRange;
-    if (chartZoom.yMin < 0) { chartZoom.yMin = 0; chartZoom.yMax = newYRange; }
+      drawFullChart();
+    }, {passive: false});
 
-    drawFullChart();
-  }, {passive: false});
+    p.canvas.addEventListener('mousedown', (e) => {
+      chartDragging = true;
+      chartDragKey = p.key;
+      chartDragStart = {x: e.clientX, y: e.clientY};
+      chartDragZoomStart = {...chartZoom};
+      chartDragYZoomStart = {...chartYZooms[p.key]};
+      p.canvas.style.cursor = 'grabbing';
+    });
 
-  canvas.addEventListener('mousedown', (e) => {
-    chartDragging = true;
-    chartDragStart = {x: e.clientX, y: e.clientY};
-    chartDragZoomStart = {...chartZoom};
-    canvas.style.cursor = 'grabbing';
-  });
+    p.canvas.addEventListener('mouseleave', () => {
+      if (p.tooltip) p.tooltip.style.display = 'none';
+    });
+
+    p.canvas.style.cursor = 'grab';
+  }
 
   window.addEventListener('mousemove', (e) => {
-    if (chartDragging) {
-      const rect = canvas.getBoundingClientRect();
+    if (chartDragging && chartDragKey) {
+      const panel = panels.find(pp => pp.key === chartDragKey);
+      if (!panel) return;
+      const rect = panel.canvas.getBoundingClientRect();
       const dx = (e.clientX - chartDragStart.x) / rect.width;
       const dy = (e.clientY - chartDragStart.y) / rect.height;
       const xRange = chartDragZoomStart.xMax - chartDragZoomStart.xMin;
-      const yRange = chartDragZoomStart.yMax - chartDragZoomStart.yMin;
-
       let newXMin = chartDragZoomStart.xMin - dx * xRange;
-      let newYMin = chartDragZoomStart.yMin + dy * yRange;
       newXMin = Math.max(0, Math.min(1 - xRange, newXMin));
-      newYMin = Math.max(0, Math.min(1 - yRange, newYMin));
-
       chartZoom.xMin = newXMin;
       chartZoom.xMax = newXMin + xRange;
-      chartZoom.yMin = newYMin;
-      chartZoom.yMax = newYMin + yRange;
+
+      const yz = chartYZooms[chartDragKey];
+      const yRange = chartDragYZoomStart.yMax - chartDragYZoomStart.yMin;
+      let newYMin = chartDragYZoomStart.yMin + dy * yRange;
+      newYMin = Math.max(0, Math.min(1 - yRange, newYMin));
+      yz.yMin = newYMin;
+      yz.yMax = newYMin + yRange;
+
       drawFullChart();
       return;
     }
 
     // Tooltip on hover
-    if (!canvas._chartDots || !tooltip) return;
-    const rect = canvas.getBoundingClientRect();
-    const dpr = window.devicePixelRatio || 1;
-    const mx = (e.clientX - rect.left);
-    const my = (e.clientY - rect.top);
-
-    let closest = null;
-    let closestDist = Infinity;
-    for (const dot of canvas._chartDots) {
-      // dot x/y are in CSS pixels (pre-dpr scale)
-      const dx = mx - dot.x;
-      const dy = my - dot.y;
-      const dist = Math.sqrt(dx*dx + dy*dy);
-      if (dist < closestDist) { closestDist = dist; closest = dot; }
-    }
-
-    if (closest && closestDist < 20) {
-      const d = closest.data;
-      const metric = canvas._chartMetric;
-      const metricLabels = {ttft_s:'TTFT',ttfp_s:'TTFP',tokens_per_second:'Tok/s',asr_latency_s:'ASR',tts_latency_s:'TTS',total_stack_s:'Stack',total_duration_s:'LLM Duration',conv_size_tokens:'Conv Size'};
-      const isTime = (metric === 'ttft_s' || metric === 'ttfp_s');
-      const valFmt = isTime ? Math.round(closest.val) + ' ms' : (closest.val < 10 ? closest.val.toFixed(2) : closest.val.toFixed(0));
-      tooltip.innerHTML = `<span style="color:${closest.color};font-weight:700">${closest.bid}</span> &middot; Seq ${d.message_seq}<br>`
-        + `<span style="color:#fff">${metricLabels[metric]}: ${valFmt}</span><br>`
-        + `TTFT: ${d.ttft_s !== null ? Math.round(d.ttft_s*1000)+' ms' : '—'} &middot; ${d.tokens_per_second > 0 ? d.tokens_per_second.toFixed(1)+' tok/s' : ''}<br>`
-        + `Conv: ${d.conv_size_tokens} &middot; Compl: ${d.completion_tokens}`;
-      tooltip.style.display = 'block';
-      // Position tooltip near dot but keep in bounds
-      let tx = closest.x + 14;
-      let ty = closest.y - 10;
-      if (tx + 200 > rect.width) tx = closest.x - 210;
-      if (ty < 0) ty = 10;
-      tooltip.style.left = tx + 'px';
-      tooltip.style.top = ty + 'px';
-      canvas.style.cursor = 'crosshair';
-    } else {
-      tooltip.style.display = 'none';
-      if (!chartDragging) canvas.style.cursor = 'grab';
+    for (const p of panels) {
+      const rect = p.canvas.getBoundingClientRect();
+      const mx = e.clientX - rect.left;
+      const my = e.clientY - rect.top;
+      if (mx < 0 || mx > rect.width || my < 0 || my > rect.height) {
+        if (p.tooltip) p.tooltip.style.display = 'none';
+        continue;
+      }
+      if (!p.canvas._chartDots || !p.tooltip) continue;
+      let closest = null, closestDist = Infinity;
+      for (const dot of p.canvas._chartDots) {
+        const dist = Math.sqrt((mx - dot.x)**2 + (my - dot.y)**2);
+        if (dist < closestDist) { closestDist = dist; closest = dot; }
+      }
+      if (closest && closestDist < 20) {
+        const d = closest.data;
+        const metric = p.canvas._chartMetric;
+        const metricLabels = {ttft_s:'TTFT',ttfp_s:'TTFP',asr_latency_s:'ASR',tts_latency_s:'TTS'};
+        const valFmt = Math.round(closest.val) + ' ms';
+        p.tooltip.innerHTML = `<span style="color:${closest.color};font-weight:700">${closest.bid}</span> &middot; Seq ${d.message_seq}<br>`
+          + `<span style="color:#fff">${metricLabels[metric]||metric}: ${valFmt}</span><br>`
+          + `TTFT: ${d.ttft_s !== null ? Math.round(d.ttft_s*1000)+' ms' : '—'} &middot; ${d.tokens_per_second > 0 ? d.tokens_per_second.toFixed(1)+' tok/s' : ''}<br>`
+          + `Conv: ${d.conv_size_tokens} &middot; Compl: ${d.completion_tokens}`;
+        p.tooltip.style.display = 'block';
+        let tx = closest.x + 14, ty = closest.y - 10;
+        if (tx + 200 > rect.width) tx = closest.x - 210;
+        if (ty < 0) ty = 10;
+        p.tooltip.style.left = tx + 'px';
+        p.tooltip.style.top = ty + 'px';
+        p.canvas.style.cursor = 'crosshair';
+      } else {
+        p.tooltip.style.display = 'none';
+        if (!chartDragging) p.canvas.style.cursor = 'grab';
+      }
     }
   });
 
   window.addEventListener('mouseup', () => {
     if (chartDragging) {
       chartDragging = false;
-      canvas.style.cursor = 'grab';
+      chartDragKey = null;
+      for (const p of panels) p.canvas.style.cursor = 'grab';
     }
   });
-
-  canvas.addEventListener('mouseleave', () => {
-    if (tooltip) tooltip.style.display = 'none';
-  });
-
-  canvas.style.cursor = 'grab';
 })();
 
 async function exportJSON() {
