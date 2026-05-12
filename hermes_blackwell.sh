@@ -38,7 +38,7 @@ docker run -d \
     --reasoning-parser qwen3 \
     --enable-auto-tool-choice \
     --tool-call-parser qwen3_coder \
-    --gpu-memory-utilization 0.85 \
+    --gpu-memory-utilization 0.70 \
     --kv-cache-dtype auto \
     --max-num-seqs 6 \
     --limit-mm-per-prompt '{"image":16}' \
