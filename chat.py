@@ -6,7 +6,7 @@ import json
 
 app = Flask(__name__)
 
-API_URL = "http://localhost:8001/v1/chat/completions"
+API_URL = "http://localhost:8000/v1/chat/completions"
 
 @app.route("/api/chat", methods=["POST"])
 def chat():
@@ -20,6 +20,7 @@ def chat():
     api_messages.extend(messages)
 
     payload = {
+        "model": "",
         "messages": api_messages,
         "max_tokens": body.get("max_tokens", 4096),
         "temperature": body.get("temperature", 0.7),
