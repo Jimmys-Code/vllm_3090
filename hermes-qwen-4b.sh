@@ -28,17 +28,16 @@ docker run -d \
   -e TORCH_CUDA_ARCH_LIST="7.0 7.5 8.0 8.9 9.0 10.0 12.0" \
   vllm/vllm-openai:nightly \
     SubSir/Qwen3.5-4B-AWQ \
-    --max-model-len 24000 \
+    --max-model-len 16000 \
     --reasoning-parser qwen3 \
-    --enable-auto-tool-choice \
-    --tool-call-parser qwen3_coder \
-    --gpu-memory-utilization 0.09 \
+    --gpu-memory-utilization 0.11 \
     --kv-cache-dtype auto \
     --max-num-seqs 2 \
     --enable-prefix-caching \
-    --max-num-batched-tokens 2048 \
+    --max-num-batched-tokens 1024 \
     --mamba-ssm-cache-dtype float16 \
     --mamba-cache-mode align \
+    --enforce-eager \
     -cc '{"inductor_compile_config": {"benchmark_combo_kernel": false, "combo_kernels": false}}'
 
 echo
